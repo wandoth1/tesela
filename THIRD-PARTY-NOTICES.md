@@ -2451,7 +2451,7 @@ SOFTWARE.
 
 Used by:
 
-- tesela-ui 0.1.6 (https://github.com/wandoth1/tesela)
+- tesela-ui 0.1.7 (https://github.com/wandoth1/tesela)
 
 ```text
 MIT License
@@ -2675,13 +2675,13 @@ SOFTWARE.
 
 Used by:
 
-- tesela-app 0.1.6 (https://github.com/wandoth1/tesela)
-- tesela-cleaner 0.1.6 (https://github.com/wandoth1/tesela)
-- tesela-layout 0.1.6 (https://github.com/wandoth1/tesela)
-- tesela-model 0.1.6 (https://github.com/wandoth1/tesela)
-- tesela-scanner 0.1.6 (https://github.com/wandoth1/tesela)
-- tesela-scan 0.1.6 (https://github.com/wandoth1/tesela)
-- tesela-update 0.1.6 (https://github.com/wandoth1/tesela)
+- tesela-app 0.1.7 (https://github.com/wandoth1/tesela)
+- tesela-cleaner 0.1.7 (https://github.com/wandoth1/tesela)
+- tesela-layout 0.1.7 (https://github.com/wandoth1/tesela)
+- tesela-model 0.1.7 (https://github.com/wandoth1/tesela)
+- tesela-scanner 0.1.7 (https://github.com/wandoth1/tesela)
+- tesela-scan 0.1.7 (https://github.com/wandoth1/tesela)
+- tesela-update 0.1.7 (https://github.com/wandoth1/tesela)
 - accesskit 0.25.2 (https://github.com/AccessKit/accesskit)
 - accesskit_consumer 0.39.2 (https://github.com/AccessKit/accesskit)
 - accesskit_windows 0.35.2 (https://github.com/AccessKit/accesskit)
