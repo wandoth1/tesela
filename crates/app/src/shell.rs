@@ -412,8 +412,12 @@ mod captura {
         }
     }
 
+    /// One egui pass. There is no renderer to upload textures, and egui asserts (in debug builds) that a `TexturesDelta` is
+    /// not dropped with pending deltas, so they are discarded on purpose.
     fn pasada(ctx: &egui::Context, f: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
-        ctx.run_ui(egui::RawInput::default(), f)
+        let mut out = ctx.run_ui(egui::RawInput::default(), f);
+        out.textures_delta.clear();
+        out
     }
 
     /// Reads a PNG back: width, height, RGBA bytes, and whether it carries no text chunks (no software, author or date).
