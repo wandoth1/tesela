@@ -8,9 +8,9 @@ Icons: Fluent UI System Icons, Microsoft Corporation, MIT license.
 
 ## Licenses used
 
-- MIT License (158 component(s))
+- MIT License (161 component(s))
 - Apache License 2.0 (9 component(s))
-- Unicode License v3 (3 component(s))
+- Unicode License v3 (7 component(s))
 - Boost Software License 1.0 (2 component(s))
 - ISC License (1 component(s))
 - zlib License (1 component(s))
@@ -1092,7 +1092,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - bitflags 2.13.2 (https://github.com/bitflags/bitflags)
-- log 0.4.34 (https://github.com/rust-lang/log)
+- log 0.4.35 (https://github.com/rust-lang/log)
 - num-traits 0.2.19 (https://github.com/rust-num/num-traits)
 
 ```text
@@ -1128,7 +1128,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- uuid 1.29.0 (https://github.com/uuid-rs/uuid)
+- uuid 1.29.3 (https://github.com/uuid-rs/uuid)
 
 ```text
 Copyright (c) 2014 The Rust Project Developers
@@ -1520,7 +1520,41 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- fearless_simd 0.4.1 (https://github.com/linebender/fearless_simd)
+- stable_deref_trait 1.2.1 (https://github.com/storyyeller/stable_deref_trait)
+
+```text
+Copyright (c) 2017 Robert Grosse
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+## MIT License
+
+Used by:
+
+- fearless_simd 1.3.0 (https://github.com/linebender/fearless_simd)
 - kurbo 0.13.1 (https://github.com/linebender/kurbo)
 - peniko 0.6.1 (https://github.com/linebender/peniko)
 - polycool 0.4.0 (https://github.com/linebender/kurbo)
@@ -1700,8 +1734,8 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - font-types 0.12.7 (https://github.com/googlefonts/fontations)
-- read-fonts 0.41.0 (https://github.com/googlefonts/fontations)
-- skrifa 0.44.0 (https://github.com/googlefonts/fontations)
+- read-fonts 0.46.0 (https://github.com/googlefonts/fontations)
+- skrifa 0.49.0 (https://github.com/googlefonts/fontations)
 
 ```text
 Copyright (c) 2019 Fontations Developers
@@ -1986,6 +2020,41 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
+- fearless_simd_macros 0.1.0 (https://github.com/linebender/fearless_simd)
+
+```text
+Copyright (c) 2026 The Fearless SIMD authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+## MIT License
+
+Used by:
+
 - bit-set 0.10.0 (https://github.com/contain-rs/bit-set)
 
 ```text
@@ -2021,11 +2090,11 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- serde_spanned 1.1.2 (https://github.com/toml-rs/toml)
-- toml 1.1.8+spec-1.1.0 (https://github.com/toml-rs/toml)
-- toml_datetime 1.1.2+spec-1.1.0 (https://github.com/toml-rs/toml)
-- toml_parser 1.1.5+spec-1.1.0 (https://github.com/toml-rs/toml)
-- toml_writer 1.1.3+spec-1.1.0 (https://github.com/toml-rs/toml)
+- serde_spanned 1.1.3 (https://github.com/toml-rs/toml)
+- toml 1.2.3+spec-1.1.0 (https://github.com/toml-rs/toml)
+- toml_datetime 1.1.3+spec-1.1.0 (https://github.com/toml-rs/toml)
+- toml_parser 1.1.7+spec-1.1.0 (https://github.com/toml-rs/toml)
+- toml_writer 1.2.0+spec-1.1.0 (https://github.com/toml-rs/toml)
 
 ```text
 Copyright (c) Individual contributors
@@ -2082,6 +2151,23 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+```
+
+## MIT License
+
+Used by:
+
+- synstructure 0.14.0 (https://github.com/mystor/synstructure)
+
+```text
+Copyright 2016 Nika Layzell
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ```
 
@@ -2148,8 +2234,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- vello_common 0.2.0 (https://github.com/linebender/vello)
-- vello_cpu 0.2.0 (https://github.com/linebender/vello)
+- vello_common 0.4.0 (https://github.com/linebender/vello)
+- vello_cpu 0.4.0 (https://github.com/linebender/vello)
 
 ```text
 Copyright 2020 the Vello Authors
@@ -2334,7 +2420,7 @@ SOFTWARE.
 
 Used by:
 
-- rfd 0.17.2 (https://github.com/PolyMeilex/rfd)
+- rfd 0.18.0 (https://github.com/PolyMeilex/rfd)
 
 ```text
 MIT License
@@ -2427,7 +2513,7 @@ SOFTWARE.
 
 Used by:
 
-- rfd 0.17.2 (https://github.com/PolyMeilex/rfd)
+- rfd 0.18.0 (https://github.com/PolyMeilex/rfd)
 
 ```text
 MIT License
@@ -2558,7 +2644,7 @@ Used by:
 - wgpu-hal 30.0.1 (https://github.com/gfx-rs/wgpu)
 - wgpu-naga-bridge 30.0.1 (https://github.com/gfx-rs/wgpu)
 - wgpu-types 30.0.1 (https://github.com/gfx-rs/wgpu)
-- wgpu 30.0.1 (https://github.com/gfx-rs/wgpu)
+- wgpu 30.0.2 (https://github.com/gfx-rs/wgpu)
 
 ```text
 MIT License
@@ -2600,13 +2686,13 @@ Used by:
 - accesskit_consumer 0.39.2 (https://github.com/AccessKit/accesskit)
 - accesskit_windows 0.35.2 (https://github.com/AccessKit/accesskit)
 - dpi 0.1.2 (https://github.com/rust-windowing/winit)
-- ecolor 0.37.0 (https://github.com/emilk/egui)
-- eframe 0.37.0 (https://github.com/emilk/egui/tree/main/crates/eframe)
-- egui-wgpu 0.37.0 (https://github.com/emilk/egui/tree/main/crates/egui-wgpu)
-- egui-winit 0.37.0 (https://github.com/emilk/egui/tree/main/crates/egui-winit)
-- egui 0.37.0 (https://github.com/emilk/egui)
-- emath 0.37.0 (https://github.com/emilk/egui/tree/main/crates/emath)
-- epaint 0.37.0 (https://github.com/emilk/egui/tree/main/crates/epaint)
+- ecolor 0.38.0 (https://github.com/emilk/egui)
+- eframe 0.38.0 (https://github.com/emilk/egui/tree/main/crates/eframe)
+- egui-wgpu 0.38.0 (https://github.com/emilk/egui/tree/main/crates/egui-wgpu)
+- egui-winit 0.38.0 (https://github.com/emilk/egui/tree/main/crates/egui-winit)
+- egui 0.38.0 (https://github.com/emilk/egui)
+- emath 0.38.0 (https://github.com/emilk/egui/tree/main/crates/emath)
+- epaint 0.38.0 (https://github.com/emilk/egui/tree/main/crates/epaint)
 - fluent-langneg 0.13.1 (https://github.com/projectfluent/fluent-langneg-rs)
 - intl_pluralrules 7.0.2 (https://github.com/zbraniecki/pluralrules)
 - libm 0.2.16 (https://github.com/rust-lang/compiler-builtins)
@@ -2823,7 +2909,7 @@ SOFTWARE.
 
 Used by:
 
-- rustc-hash 2.1.3 (https://github.com/rust-lang/rustc-hash)
+- rustc-hash 2.1.4 (https://github.com/rust-lang/rustc-hash)
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -2866,7 +2952,7 @@ Used by:
 - serde 1.0.229 (https://github.com/serde-rs/serde)
 - serde_core 1.0.229 (https://github.com/serde-rs/serde)
 - serde_derive 1.0.229 (https://github.com/serde-rs/serde)
-- serde_json 1.0.154 (https://github.com/serde-rs/json)
+- serde_json 1.0.157 (https://github.com/serde-rs/json)
 - smol_str 0.2.2 (https://github.com/rust-analyzer/smol_str)
 - syn 2.0.119 (https://github.com/dtolnay/syn)
 - syn 3.0.9 (https://github.com/dtolnay/syn)
@@ -3102,7 +3188,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- harfrust 0.12.0 (https://github.com/harfbuzz/harfrust)
+- harfrust 0.15.0 (https://github.com/harfbuzz/harfrust)
 
 ```text
 The MIT License (MIT)
@@ -3233,6 +3319,10 @@ authorization of the copyright holder.
 Used by:
 
 - tinystr 0.8.4 (https://github.com/unicode-org/icu4x)
+- yoke-derive 0.8.4 (https://github.com/unicode-org/icu4x)
+- yoke 0.8.4 (https://github.com/unicode-org/icu4x)
+- zerofrom-derive 0.1.8 (https://github.com/unicode-org/icu4x)
+- zerofrom 0.1.8 (https://github.com/unicode-org/icu4x)
 
 ```text
 UNICODE LICENSE V3
