@@ -522,8 +522,8 @@ pub fn meta(h: &Handle) -> Result<Meta, Win32> {
         links: std_info.NumberOfLinks,
         attrs: basic.FileAttributes,
         reparse_tag,
-        is_dir: std_info.Directory,
-        delete_pending: std_info.DeletePending,
+        is_dir: std_info.Directory != 0,
+        delete_pending: std_info.DeletePending != 0,
         alloc: std_info.AllocationSize.max(0) as u64,
         logical: std_info.EndOfFile.max(0) as u64,
         newest_filetime: basic
@@ -723,7 +723,7 @@ pub(crate) fn delete_on_handle(h: &Handle) -> Result<(), Win32> {
     ) {
         return Err(e);
     }
-    let legacy = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let legacy = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: same as above, using the structure for the legacy class.
     let ok = unsafe {
         SetFileInformationByHandle(
@@ -1022,7 +1022,7 @@ pub fn preallocate_for_test(path: &Path, bytes: i64) -> Result<(), Win32> {
 #[cfg(test)]
 pub fn delete_legacy_for_test(path: &Path) -> Result<(), Win32> {
     let h = open_path(path, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_ALL)?;
-    let legacy = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let legacy = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: `h.0` is a valid handle opened with DELETE; the pointer refers to `legacy`, whose size is passed.
     let ok = unsafe {
         SetFileInformationByHandle(
