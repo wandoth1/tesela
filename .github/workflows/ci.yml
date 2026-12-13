@@ -127,8 +127,10 @@ jobs:
         env:
           RUSTFLAGS: -D warnings -C target-feature=+crt-static
       # `--screenshot` exits with code 1 if it cannot save the screenshot; this test runs BEFORE opening any window.
-      - name: Tests (capture feature, --screenshot exit code)
-        run: cargo test -p tesela-app --features capture --locked --test screenshot
+      # The unit tests of the binary (`--bin tesela`) also run here because with `capture` they include the one that checks
+      # the PNG's pixel dimensions and pixel order, which is not compiled without the feature.
+      - name: Tests (capture feature, --screenshot exit code and PNG contents)
+        run: cargo test -p tesela-app --features capture --locked --test screenshot --bin tesela
         env:
           RUSTFLAGS: -D warnings -C target-feature=+crt-static
           # This test launches tesela.exe as a child process; it runs only with TESELA_PROCESS_TESTS=1 (see the README).
