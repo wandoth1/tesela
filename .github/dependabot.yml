@@ -23,7 +23,12 @@ updates:
           - "windows"
           - "windows-*"
     ignore:
-      # `windows` and `windows-sys` have no 0.100 release yet, and `#[implement]` needs the same `windows-core` as `windows`
-      # (0.62). Remove this entry, and the group above takes over, when `windows` 0.100 is published.
+      # windows 0.101 exists, but accesskit_windows, wgpu-hal and gpu-allocator still require windows 0.62: moving our own
+      # code would ship two copies of the COM runtime (windows-core) with no functional gain. Remove these entries, and the
+      # group above takes over, when those crates depend on windows 0.101+. The migration is parked on hold/windows-0101.
+      - dependency-name: "windows"
+        versions: [">=0.100.0"]
       - dependency-name: "windows-core"
+        versions: [">=0.100.0"]
+      - dependency-name: "windows-sys"
         versions: [">=0.100.0"]

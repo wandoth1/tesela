@@ -296,9 +296,9 @@ impl Shell {
             return;
         }
         if let Some(img) = image {
-            let [w, h] = img.size;
+            let [w, h] = img.resolution();
             let mut rgba = Vec::with_capacity(w * h * 4);
-            for p in &img.pixels {
+            for p in img.pixels() {
                 rgba.extend_from_slice(&p.to_array());
             }
             // Never overwrite an existing file unless `--overwrite` is set (also checked at startup).
