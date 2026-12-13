@@ -10,7 +10,7 @@ use egui::{
     Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
-/// Resize handles of a resizable `egui::Window` and the message that names each one. egui 0.37 gives the eight handles
+/// Resize handles of a resizable `egui::Window` and the message that names each one. egui 0.38 gives the eight handles
 /// accessible names hard-coded in English ("Resize window right edge", ...); the salts are the ones egui uses.
 const RESIZE_HANDLES: [(&str, &str); 8] = [
     ("right", "window-resize-right"),

@@ -150,8 +150,9 @@ goes through the same safe engine (`PLAN.md` §3.7) and its audits.
 |---|---|
 | v0.1.5 (beta) | Installer with a setup UI: only for me or for all users, install folder, optional desktop shortcut (the taskbar cannot be pinned by an installer). Select several items before the basket. *Review* categories for Windows error reports and crash dumps (Recycle Bin only, never permanent). Released as a beta after the owner's local test and an external audit |
 | v0.1.6 (beta hotfix) | Revokes hidden local-mail permanent-deletion consent and excludes diagnostic mail files that cannot be permanently deleted from the consent count; no new cleaning categories |
-| v0.1.7 | New home screen with three entries: **Quick clean**, **Optimize**, **Explore the disk**. Quick clean measures only the catalog locations (no full scan), shows categories with sizes and checkboxes (*Safe* preselected) and reuses the basket, confirmation and engine. Developer caches: *Safe* when documented and regenerable (npm, pip, NuGet HTTP/plugin caches, Electron caches of closed apps); *Info only* with the official command for the rest (uv, pnpm, Cargo, Gradle, Go, Maven, Docker, WSL). Claude Code and Codex history is the user's data: shown with its size and how to prune it, never deleted |
-| v0.1.8 | **Optimize, honest version:** read-only. Memory explained in plain words, the programs using the most (with "Go to window"; Tesela never kills processes), startup apps (`ms-settings:startupapps`), pending restart. No "free RAM" button: emptying working sets or the standby list usually makes the system slower, and the screen says why |
+| v0.1.7 | Security and maintenance release, the first stable one since v0.1.4 (includes v0.1.5 and v0.1.6): `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659) and dependency updates, including egui 0.38. No new features; windows 0.101 is parked until its dependents move |
+| v0.1.8 | New home screen with three entries: **Quick clean**, **Optimize**, **Explore the disk**. Quick clean measures only the catalog locations (no full scan), shows categories with sizes and checkboxes (*Safe* preselected) and reuses the basket, confirmation and engine. Developer caches: *Safe* when documented and regenerable (npm, pip, NuGet HTTP/plugin caches, Electron caches of closed apps); *Info only* with the official command for the rest (uv, pnpm, Cargo, Gradle, Go, Maven, Docker, WSL). Claude Code and Codex history is the user's data: shown with its size and how to prune it, never deleted |
+| v0.1.9 | **Optimize, honest version:** read-only. Memory explained in plain words, the programs using the most (with "Go to window"; Tesela never kills processes), startup apps (`ms-settings:startupapps`), pending restart. No "free RAM" button: emptying working sets or the standby list usually makes the system slower, and the screen says why |
 | v0.2 | Everything in §6 that validation supports, plus the **limited administrator helper**: Windows error reports of the machine, `Minidump`, `MEMORY.DMP`, `LiveKernelReports`, old CBS logs, and `C:\Windows\Temp` only for entries owned by SYSTEM, Administrators or TrustedInstaller that non-administrators cannot modify. Out of scope: `SoftwareDistribution`, Delivery Optimization and `Windows.old` (Tesela opens the Settings page), and `WinSxS`, `C:\Windows\Installer`, `hiberfil.sys` and restore points (never) |
 
 ## 6. After validation (only if the metric comes out well)
@@ -170,7 +171,7 @@ goes through the same safe engine (`PLAN.md` §3.7) and its audits.
   - what was done by Windows, OneDrive or other tools is out of scope and it says so.
 - **Seeing the inaccessible:** an elevated read-only helper that names what the user cannot read, without offering to
   delete it. It comes sooner or later depending on what is measured in month 2.
-- **Technical segment** (partly brought forward to v0.1.7, §5b): development caches through their official command, with its exact scope (for
+- **Technical segment** (partly brought forward to v0.1.8, §5b): development caches through their official command, with its exact scope (for
   example, `docker builder prune` instead of `docker system prune` if only the build cache is wanted; `uv cache
   clean` or `prune` as appropriate) and project folders with abstention conditions (uncommitted changes,
   links, no lockfile).
@@ -226,6 +227,10 @@ goes through the same safe engine (`PLAN.md` §3.7) and its audits.
   space" walkthrough is always accessible and never turns into a "health" alarm.
 
 ## 10. Decision log
+
+- **2026-12-13:**
+  - v0.1.7 is a security and maintenance release, published as the stable release; it is the first stable one since v0.1.4.
+    The home screen with three entries moves to v0.1.8 and the honest Optimize screen to v0.1.9 (§5b).
 
 - **2026-10-17:**
   - Segments widened to people who only want to remove junk and to developers (§2).

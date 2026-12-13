@@ -90,7 +90,7 @@ pub struct Shell {
     pub shot_frames: u32,
     #[cfg_attr(not(feature = "capture"), allow(dead_code))]
     pub shot_requested: bool,
-    /// Where the screenshot callback (egui 0.37) leaves the captured image until the next frame picks it up.
+    /// Where the screenshot callback (egui 0.38) leaves the captured image until the next frame picks it up.
     #[cfg_attr(not(feature = "capture"), allow(dead_code))]
     pub shot_image:
         std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<eframe::egui::ColorImage>>>>,
@@ -366,5 +366,173 @@ mod tests {
         assert!((p99 - 99.0).abs() <= 1.0);
         assert_eq!(max, 100.0);
         assert_eq!(Bench::summary(&[]).0, 0);
+    }
+}
+
+/// `--screenshot` writes the PNG with the pixel resolution of the captured image and its pixels in order. It drives the real
+/// `Shell::capture` with a synthetic image (no window, no GPU, no child process), so it runs in-process.
+#[cfg(all(test, feature = "capture"))]
+mod captura {
+    use super::*;
+    use eframe::egui::{self, Color32, ColorImage, ViewportCommand};
+    use std::sync::Arc;
+
+    /// A shell that is about to capture into `path`, in an isolated demo session (reads nothing from the disk).
+    fn shell_para_capturar(ctx: &egui::Context, path: PathBuf) -> Shell {
+        let opts = tesela_ui::Options {
+            settings: tesela_ui::Settings::default(),
+            demo: Some(tesela_ui::DemoOptions::default()),
+            animate: false,
+            start: tesela_ui::StartScreen::Home,
+            dry_run: false,
+            backend: None,
+            isolated: true,
+            update_transport: None,
+        };
+        Shell {
+            ui: TeselaUi::new(ctx, opts),
+            config: Config::default(),
+            config_path: None,
+            persist: false,
+            persist_size: false,
+            last_size: None,
+            session_settings: tesela_ui::Settings::default(),
+            last_title: String::new(),
+            bench: None,
+            idle_mem: None,
+            screenshot: Some(path),
+            screenshot_overwrite: false,
+            shot_frames: 0,
+            shot_requested: false,
+            shot_image: Default::default(),
+            shot_deadline: None,
+            normalize_scale: None,
+            norm_frames: 0,
+            wait_explore: false,
+        }
+    }
+
+    /// One egui pass. There is no renderer to upload textures, and egui asserts (in debug builds) that a `TexturesDelta` is
+    /// not dropped with pending deltas, so they are discarded on purpose.
+    fn pasada(ctx: &egui::Context, f: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
+        let mut out = ctx.run_ui(egui::RawInput::default(), f);
+        out.textures_delta.clear();
+        out
+    }
+
+    /// Reads a PNG back: width, height, RGBA bytes, and whether it carries no text chunks (no software, author or date).
+    fn leer_png(path: &std::path::Path) -> (u32, u32, Vec<u8>, bool) {
+        let file = std::fs::File::open(path).expect("the PNG exists");
+        let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+            .read_info()
+            .expect("PNG header");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("buffer size")];
+        let info = reader.next_frame(&mut buf).expect("PNG frame");
+        buf.truncate(info.buffer_size());
+        let i = reader.info();
+        let sin_texto = i.uncompressed_latin1_text.is_empty()
+            && i.compressed_latin1_text.is_empty()
+            && i.utf8_text.is_empty();
+        (info.width, info.height, buf, sin_texto)
+    }
+
+    /// Removes the test's own files and then its (empty) directory, also when an assertion fails.
+    struct DirTemporal(PathBuf);
+
+    impl Drop for DirTemporal {
+        fn drop(&mut self) {
+            if let Ok(entries) = std::fs::read_dir(&self.0) {
+                for e in entries.flatten() {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn la_captura_escribe_un_png_con_las_dimensiones_en_pixeles_y_los_pixeles_en_orden() {
+        let dir = std::env::temp_dir().join(format!("tesela-capture-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temporary directory");
+        let _limpieza = DirTemporal(dir.clone());
+        // Non-square and odd sizes, and a `source_size` (points) that differs from the resolution (pixels): the PNG must use
+        // the pixel resolution.
+        for (w, h, sw, sh) in [
+            (5usize, 2usize, 10.0f32, 4.0f32),
+            (1, 4, 2.0, 8.0),
+            (4, 1, 8.0, 2.0),
+            (13, 7, 26.0, 14.0),
+            (1280, 800, 1707.0, 1067.0),
+        ] {
+            let pixels: Vec<Color32> = (0..w * h)
+                .map(|i| {
+                    Color32::from_rgba_premultiplied(
+                        (i % 251) as u8,
+                        ((i * 3 + 7) % 251) as u8,
+                        (255 - (i % 251)) as u8,
+                        255,
+                    )
+                })
+                .collect();
+            let image =
+                ColorImage::new([w, h], pixels.clone()).with_source_size(egui::vec2(sw, sh));
+            assert_eq!(image.resolution(), [w, h]);
+            assert_ne!(
+                image.source_size(),
+                egui::vec2(w as f32, h as f32),
+                "the test must tell points from pixels"
+            );
+
+            let path = dir.join(format!("capture-{w}x{h}.png"));
+            let ctx = egui::Context::default();
+            let mut shell: Option<Shell> = None;
+            // Pass 1: the shell is created inside a pass, as eframe does; 50 frames already counted.
+            let destino = path.clone();
+            pasada(&ctx, |ui| {
+                let mut s = shell_para_capturar(ui.ctx(), destino.clone());
+                s.shot_frames = 50;
+                shell = Some(s);
+            });
+            // Pass 2: the 51st frame requests the screenshot.
+            let out = pasada(&ctx, |ui| shell.as_mut().unwrap().capture(ui.ctx()));
+            assert!(shell.as_ref().unwrap().shot_requested);
+            let callback = out
+                .viewport_output
+                .values()
+                .flat_map(|v| v.commands.iter())
+                .find_map(|c| match c {
+                    ViewportCommand::Screenshot(cb) => Some(cb.clone()),
+                    _ => None,
+                })
+                .expect("capture() asks for a screenshot");
+            // The integration (egui-wgpu) completes the callback with the image read back from the surface.
+            callback.complete(Arc::new(image));
+            // Pass 3: the shell picks the image up, writes the PNG and closes the window.
+            let out = pasada(&ctx, |ui| shell.as_mut().unwrap().capture(ui.ctx()));
+            assert!(
+                shell.as_ref().unwrap().screenshot.is_none(),
+                "the capture finished"
+            );
+            assert!(
+                out.viewport_output
+                    .values()
+                    .flat_map(|v| v.commands.iter())
+                    .any(|c| matches!(c, ViewportCommand::Close)),
+                "the window closes after the capture"
+            );
+            let (pw, ph, rgba, sin_texto) = leer_png(&path);
+            assert_eq!(
+                (pw as usize, ph as usize),
+                (w, h),
+                "the PNG has the pixel resolution, not `source_size`"
+            );
+            assert!(sin_texto, "the PNG has no text chunks");
+            let esperado: Vec<u8> = pixels.iter().flat_map(|p| p.to_array()).collect();
+            assert_eq!(
+                rgba, esperado,
+                "pixel order and values are unchanged ({w}x{h})"
+            );
+        }
+        assert!(!crate::output::failed());
     }
 }

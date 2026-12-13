@@ -4,6 +4,29 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 (`major.minor.patch`, no suffixes: an MSI does not allow `-rc1`). `release.yml` copies the section of the tag's version to the
 notes of the GitHub Release, so each version needs its section here.
 
+## [0.1.7] - 2026-12-13
+
+Security and maintenance release: the first stable version since v0.1.4. It includes everything from the v0.1.5 and v0.1.6
+betas (see their sections below) and adds no features. **Cleaning still changes files**: review the confirmation, especially
+any permanent-deletion warning. The binaries remain unsigned, so Windows SmartScreen may warn; signing is still pending.
+
+### Security
+
+- `serde_json` 1.0.157 fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659. In Tesela it only reads the answer
+  to the optional update check, which is off by default, travels over TLS and is limited to 1 MiB, so the risk was low. The
+  published v0.1.4 to v0.1.6 builds contain the vulnerable version.
+
+### Changed
+
+- Dependencies: egui, eframe and egui_kittest 0.38, wgpu 30.0.2, uuid, toml, rustc-hash and the GitHub Actions used by CI.
+  The only visible change is a 0.3 px adjustment of the search box text to the pixel grid.
+
+### Not updated
+
+- `windows` 0.101: `accesskit_windows`, `wgpu-hal` and `gpu-allocator` still depend on windows 0.62, so moving Tesela alone
+  would bundle two copies of `windows-core` with no benefit. The migration waits on the `hold/windows-0101` branch until
+  those crates move.
+
 ## [0.1.6] - 2026-10-18
 
 Security hotfix for the v0.1.5 beta. Cleaning changes files: review the confirmation, especially any permanent-deletion

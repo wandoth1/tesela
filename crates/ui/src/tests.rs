@@ -71,7 +71,7 @@ fn harness(o: Options) -> Harness<'static, App> {
 }
 
 /// Like `harness`, for tests that lay out text in a script whose fallback font is only loaded one frame later.
-/// egui_kittest (0.37) panics by default on a character no installed font can draw; the real app draws tofu for that
+/// egui_kittest (0.38) panics by default on a character no installed font can draw; the real app draws tofu for that
 /// single frame (the default `MissingGlyphPolicy::Tofu`), so these tests opt into the same policy.
 fn harness_allowing_tofu(o: Options) -> Harness<'static, App> {
     let mut h = Harness::builder()
@@ -2174,9 +2174,9 @@ fn la_barra_de_estado_avisa_de_que_las_cifras_son_de_la_cuota_de_la_cuenta() {
 mod flow;
 mod select;
 
-/// M1 (egui 0.37): the search `TextEdit` takes a theme `min_size` of `interact_size.y` (32 px) and puts the text at the top;
-/// the row must stay as in 0.36: as tall as its text (not 32 px) and centered with the magnifier, which is centered in the
-/// 34 px box that holds both.
+/// M1 (egui 0.37, still true in 0.38): the search `TextEdit` takes a theme `min_size` of `interact_size.y` (32 px); the row
+/// must stay as in 0.36: as tall as its text (not 32 px) and centered with the magnifier, which is centered in the 34 px box
+/// that holds both. (0.37 also put the text at the top; 0.38 centers it again.)
 #[test]
 fn la_barra_de_busqueda_no_crece_y_su_texto_queda_centrado_con_la_lupa() {
     let h = harness(opts(StartScreen::Map(MapStart::default())));
@@ -2231,7 +2231,7 @@ fn la_barra_de_busqueda_no_crece_y_su_texto_queda_centrado_con_la_lupa() {
     }
 }
 
-/// M3 (egui 0.37): the eight resize handles of a resizable window come named in English; Tesela renames them in the interface
+/// M3 (egui 0.37, still true in 0.38): the eight resize handles of a resizable window come named in English; Tesela renames them in the interface
 /// language (About window and basket window, in both languages).
 #[test]
 fn las_ventanas_redimensionables_nombran_sus_asas_en_el_idioma() {
