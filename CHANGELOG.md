@@ -20,7 +20,6 @@ any permanent-deletion warning. The binaries remain unsigned, so Windows SmartSc
 
 - Dependencies: egui, eframe and egui_kittest 0.38, wgpu 30.0.2, uuid, toml, rustc-hash and the GitHub Actions used by CI.
   The only visible change is a 0.3 px adjustment of the search box text to the pixel grid.
-- A test now checks that a `--screenshot` PNG has the pixel dimensions of the captured image and its pixels in order.
 
 ### Not updated
 

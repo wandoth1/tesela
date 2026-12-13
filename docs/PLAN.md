@@ -430,7 +430,7 @@ Registry cleaner, "optimize" or defragment, uninstalling programs, network or cl
 **Round 15** (v0.1.7, security and maintenance release; no feature work):
 - **`serde_json` 1.0.157** fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659. In Tesela it only parses GitHub's answer in the optional update check, which is off by default, travels over TLS and is capped at 1 MiB, so the risk was low; the published v0.1.4 to v0.1.6 still ship the vulnerable version. The manifest floor is now 1.0.157.
 - **Dependencies:** egui, eframe and egui_kittest 0.38, wgpu 30.0.2, uuid, toml, rustc-hash and the CI actions.
-- **egui 0.37 to 0.38 was audited by comparing 54 rendering dumps** before and after. The only visible difference is a 0.3 px adjustment of the search box text to the pixel grid. A single-line `TextEdit` centers its text vertically again; the `interact_size.y` floor still applies, so the search row keeps its override.
+- **egui 0.37 to 0.38 was audited with 54 dumps.** The only visible difference is a 0.3 px adjustment of the search box text to the pixel grid. A single-line `TextEdit` centers its text vertically again; the `interact_size.y` floor still applies, so the search row keeps its override.
 - **windows 0.101 parked:** `accesskit_windows`, `wgpu-hal` and `gpu-allocator` still use windows 0.62, so moving our own code would duplicate `windows-core` with no functional gain. The migration is kept on the `hold/windows-0101` branch and Dependabot ignores windows, windows-core and windows-sys 0.100+ until those crates move.
 - **Capture test:** an in-process test now checks that the `--screenshot` PNG has the pixel dimensions of the captured image (not its size in points), the same pixels in order, and no text chunks.
 
