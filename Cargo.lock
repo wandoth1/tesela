@@ -1057,7 +1057,7 @@ dependencies = [
  "fluent-syntax",
  "intl-memoizer",
  "intl_pluralrules",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "self_cell",
  "smallvec",
  "unic-langid",
@@ -2388,9 +2388,9 @@ checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustc_version"
@@ -2766,7 +2766,7 @@ version = "0.1.7"
 dependencies = [
  "crossbeam-deque",
  "dunce",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "tesela-scanner",
@@ -2788,7 +2788,7 @@ dependencies = [
 name = "tesela-model"
 version = "0.1.7"
 dependencies = [
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "toml",
 ]
@@ -2828,7 +2828,7 @@ dependencies = [
  "fluent-bundle",
  "raw-window-handle",
  "rfd",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "sys-locale",
  "tesela-cleaner",
@@ -3013,7 +3013,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb30dbbd9036155e74adad6812e9898d03ec374946234fbcebd5dfc7b9187b90"
 dependencies = [
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]
