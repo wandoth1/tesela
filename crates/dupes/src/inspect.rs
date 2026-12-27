@@ -71,8 +71,7 @@ pub(crate) fn file_name(path: &[u16]) -> &[u16] {
 
 /// Would a lookup read this name as a pattern? `<`, `>` and `"` are wildcards too.
 pub(crate) fn is_pattern(name: &[u16]) -> bool {
-    name.iter()
-        .any(|&c| [b'*', b'?', b'<', b'>', b'"'].map(u16::from).contains(&c))
+    name.iter().any(|&c| b"*?<>\"".map(u16::from).contains(&c))
 }
 
 /// Is this a regular, readable file with a usable identity? Returns that identity.
