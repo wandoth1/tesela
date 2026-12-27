@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 use tempdir::TempDir;
-use tesela_dupes::{Options, Phase, Progress, Report, SkipReason, find};
+use tesela_dupes::{Options, Phase, Progress, Report, RootRejection, SkipReason, find};
 use tesela_model::{NodeId, Overlay, Tree, View, flags};
 use tesela_scanner::{ScanOptions, scan};
 
@@ -109,6 +109,13 @@ fn groups(tree: &Tree, report: &Report) -> Vec<Vec<String>> {
     out
 }
 
+/// `Report::rejected_roots` for chosen roots that were all rejected for the same reason.
+fn rejected(roots: &[NodeId], reason: RootRejection) -> Vec<(NodeId, RootRejection)> {
+    let mut out: Vec<_> = roots.iter().map(|&r| (r, reason)).collect();
+    out.sort_unstable_by_key(|r| r.0);
+    out
+}
+
 fn skipped(report: &Report) -> Vec<(SkipReason, u64)> {
     SkipReason::ALL
         .into_iter()
@@ -138,6 +145,15 @@ fn equal_and_different_contents() {
     assert!(!report.cancelled);
     let group = &report.groups[0];
     assert_eq!(group.size, 40_000);
+    // NTFS shares no clusters between files; other volumes are not predicted here.
+    if scan(scan_options(&dir))
+        .expect("scans")
+        .summary
+        .fs_name
+        .eq_ignore_ascii_case("NTFS")
+    {
+        assert!(!group.may_share_clusters);
+    }
     assert_eq!(group.hash, *blake3::hash(&data).as_bytes());
     for f in &group.files {
         let meta = fs::metadata(&f.path).unwrap();
@@ -332,6 +348,7 @@ fn project_folders_are_left_out() {
         ("p7", "go.mod"),
         ("p8", "pom.xml"),
         ("p9", "App.SLN"),
+        ("p11", "All.SlnX"),
         // A worktree or a submodule has a `.git` FILE.
         ("p10", ".git"),
     ];
@@ -350,7 +367,8 @@ fn project_folders_are_left_out() {
     expected.push(node(&tree, "plain/Node_Modules"));
     expected.sort_unstable();
     assert_eq!(report.project_folders, expected);
-    assert!(report.roots_that_are_projects.is_empty() && report.roots_denied.is_empty());
+    assert!(report.rejected_roots.is_empty() && report.partial_roots.is_empty());
+    assert_eq!(report.unlisted_folders, 0);
 
     // A chosen folder that is a project is left out and reported.
     let chosen = [node(&tree, "p1"), node(&tree, "plain/Node_Modules")];
@@ -358,9 +376,10 @@ fn project_folders_are_left_out() {
     options.roots = chosen.to_vec();
     let report = run(&tree, &options);
     assert!(report.groups.is_empty() && report.project_folders.is_empty());
-    let mut roots = chosen.to_vec();
-    roots.sort_unstable();
-    assert_eq!(report.roots_that_are_projects, roots);
+    assert_eq!(
+        report.rejected_roots,
+        rejected(&chosen, RootRejection::Project)
+    );
 
     // What is chosen INSIDE a project is compared: folders and files.
     options.roots = vec![
@@ -377,7 +396,7 @@ fn project_folders_are_left_out() {
             "plain/Node_Modules/pkg/copy"
         ]]
     );
-    assert!(report.roots_that_are_projects.is_empty());
+    assert!(report.rejected_roots.is_empty());
 }
 
 #[test]
@@ -397,12 +416,15 @@ fn a_marker_above_a_chosen_folder_is_ignored() {
         groups(&tree, &report),
         [["Documents/a", "Documents/b", "Downloads/c"]]
     );
-    assert!(report.roots_that_are_projects.is_empty() && report.project_folders.is_empty());
+    assert!(report.rejected_roots.is_empty() && report.project_folders.is_empty());
 
     // Choosing the folder that holds the marker is another matter.
     let report = run(&tree, &all());
     assert!(report.groups.is_empty());
-    assert_eq!(report.roots_that_are_projects, [0]);
+    assert_eq!(
+        report.rejected_roots,
+        rejected(&[0], RootRejection::Project)
+    );
 }
 
 #[test]
@@ -428,7 +450,11 @@ fn overlapping_roots_and_projects_do_not_depend_on_the_order() {
             let report = run(&tree, &options);
             assert_eq!(groups(&tree, &report), [files], "{roots:?}");
             assert_eq!(report.project_folders, found, "{roots:?}");
-            assert_eq!(report.roots_that_are_projects, chosen, "{roots:?}");
+            assert_eq!(
+                report.rejected_roots,
+                rejected(chosen, RootRejection::Project),
+                "{roots:?}"
+            );
         }
     };
     // The project is chosen along with the folder that contains it: it stays out.
@@ -482,12 +508,15 @@ fn only_the_last_component_of_the_scan_root_is_its_name() {
     let tree = scan_at("node_modules");
     let report = run(&tree, &all());
     assert!(report.groups.is_empty());
-    assert_eq!(report.roots_that_are_projects, [0]);
+    assert_eq!(
+        report.rejected_roots,
+        rejected(&[0], RootRejection::Project)
+    );
 
     let tree = scan_at("node_modules/pkg");
     let report = run(&tree, &all());
     assert_eq!(groups(&tree, &report), [["a", "b"]]);
-    assert!(report.roots_that_are_projects.is_empty());
+    assert!(report.rejected_roots.is_empty());
 }
 
 #[test]
@@ -499,20 +528,56 @@ fn denied_nodes_stay_out() {
     }
     let tree = tree(&dir);
     let denied = [node(&tree, "denied"), node(&tree, "e")];
+    let chosen = [node(&tree, "denied/sub"), denied[1]];
     let mut options = all();
     options.excluded = Some(Arc::new(move |id| denied.contains(&id)));
     let report = run(&tree, &options);
     assert_eq!(groups(&tree, &report), [["a", "b"]]);
-    assert!(report.roots_denied.is_empty(), "nothing denied was chosen");
+    assert!(
+        report.rejected_roots.is_empty(),
+        "nothing denied was chosen"
+    );
     // A denied root, and one inside a denied folder, are rejected and reported.
-    let rejected = [node(&tree, "denied/sub"), node(&tree, "e")];
-    options.roots = vec![rejected[0], rejected[1], node(&tree, "a"), node(&tree, "b")];
+    options.roots = vec![chosen[0], chosen[1], node(&tree, "a"), node(&tree, "b")];
     let report = run(&tree, &options);
     assert_eq!(groups(&tree, &report), [["a", "b"]]);
-    let mut expected = rejected.to_vec();
-    expected.sort_unstable();
-    assert_eq!(report.roots_denied, expected);
-    assert!(report.roots_that_are_projects.is_empty());
+    assert_eq!(
+        report.rejected_roots,
+        rejected(&chosen, RootRejection::Denied)
+    );
+}
+
+#[test]
+fn a_chosen_link_is_reported_and_not_followed() {
+    let dir = TempDir::new();
+    let data = noise(1, 20_000);
+    dir.write("target/a", &data);
+    dir.write("target/b", &data);
+    let path = dir.path("junction");
+    // A junction needs no privilege. Its target is inside this test's own folder.
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&path)
+        .arg(dir.path("target"))
+        .output()
+        .expect("runs cmd");
+    assert!(made.status.success(), "mklink failed");
+
+    let tree = tree(&dir);
+    let link = node(&tree, "junction");
+    let mut options = all();
+    options.roots = vec![link];
+    let report = run(&tree, &options);
+    assert!(report.groups.is_empty());
+    assert_eq!(
+        report.rejected_roots,
+        rejected(&[link], RootRejection::Link)
+    );
+
+    let report = run(&tree, &all());
+    assert_eq!(groups(&tree, &report), [["target/a", "target/b"]]);
+    assert!(report.rejected_roots.is_empty());
+    assert_eq!(report.unlisted_folders, 0);
 }
 
 #[test]
@@ -822,7 +887,11 @@ fn system_compressed_files_are_never_confused() {
         .is_ok_and(|o| o.status.success());
     let tree = tree(&dir);
     if !compressed || tree.node(node(&tree, "a")).alloc >= data.len() as u64 {
-        eprintln!("not checked: this volume did not compress the files");
+        // Written past the test harness capture, so that a run that checked nothing says so.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED system_compressed_files_are_never_confused: the files were not compressed"
+        );
         return;
     }
     assert_eq!(tree.node(node(&tree, "a")).flags & flags::REPARSE, 0);

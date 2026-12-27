@@ -1,6 +1,6 @@
 //! Stage 1: candidates, taken from the tree alone. No file system access.
 
-use crate::Options;
+use crate::{Options, RootRejection};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tesela_model::{NodeId, Tree, View, flags};
 
@@ -12,8 +12,9 @@ pub(crate) struct Selection {
     /// Links (reparse points that are not cloud files) that are large enough to have been candidates.
     pub links: u64,
     pub project_folders: Vec<NodeId>,
-    pub roots_that_are_projects: Vec<NodeId>,
-    pub roots_denied: Vec<NodeId>,
+    pub rejected_roots: Vec<(NodeId, RootRejection)>,
+    pub partial_roots: Vec<NodeId>,
+    pub unlisted_folders: u64,
 }
 
 /// A file or folder whose presence makes its folder a project.
@@ -29,7 +30,10 @@ fn is_marker(name: &[u8]) -> bool {
         b"pom.xml",
     ];
     MARKERS.iter().any(|m| name.eq_ignore_ascii_case(m))
-        || (name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".sln"))
+        || [b".sln".as_slice(), b".slnx"].iter().any(|suffix| {
+            name.len() >= suffix.len()
+                && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        })
 }
 
 /// Is `id` a folder that is left out, with everything below it: `node_modules`, or one holding a marker?
@@ -51,6 +55,11 @@ fn is_project(tree: &Tree, id: NodeId) -> bool {
             .any(|c| tree.node(c).flags & flags::SYSTEM_INFO == 0 && is_marker(tree.name_bytes(c)))
 }
 
+/// A reparse point without the CLOUD flag is a link; the scanner applies the same rule to folders.
+fn is_link(node_flags: u16) -> bool {
+    node_flags & flags::REPARSE != 0 && node_flags & flags::CLOUD == 0
+}
+
 pub(crate) fn select(view: View<'_>, options: &Options, cancel: &AtomicBool) -> Selection {
     let tree = view.tree();
     let excluded = |id: NodeId| options.excluded.as_ref().is_some_and(|f| f(id));
@@ -63,7 +72,10 @@ pub(crate) fn select(view: View<'_>, options: &Options, cancel: &AtomicBool) -> 
     let mut roots = options.roots.clone();
     roots.sort_unstable();
     roots.dedup();
-    'roots: for root in roots {
+    'roots: for &root in &roots {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         if root as usize >= tree.len() || !view.is_visible(root) {
             continue;
         }
@@ -72,20 +84,33 @@ pub(crate) fn select(view: View<'_>, options: &Options, cancel: &AtomicBool) -> 
         let mut cur = Some(root);
         while let Some(id) = cur {
             if excluded(id) {
-                out.roots_denied.push(root);
+                out.rejected_roots.push((root, RootRejection::Denied));
                 continue 'roots;
             }
             cur = tree.parent(id);
         }
-        if is_project(tree, root) {
-            out.roots_that_are_projects.push(root);
+        let node = tree.node(root);
+        let rejection = if is_link(node.flags) {
+            Some(RootRejection::Link)
+        } else if is_project(tree, root) {
+            Some(RootRejection::Project)
+        } else if node.is_dir() && node.flags & flags::ERROR != 0 {
+            Some(RootRejection::Unreadable)
+        } else {
+            None
+        };
+        if let Some(rejection) = rejection {
+            out.rejected_roots.push((root, rejection));
             continue;
+        }
+        if node.is_dir() && node.flags & flags::INCOMPLETE != 0 {
+            out.partial_roots.push(root);
         }
 
         stack.push(root);
         while let Some(id) = stack.pop() {
             if cancel.load(Ordering::Relaxed) {
-                return out;
+                break 'roots;
             }
             if std::mem::replace(&mut seen[id as usize], true) || removed(id) || excluded(id) {
                 continue;
@@ -94,8 +119,7 @@ pub(crate) fn select(view: View<'_>, options: &Options, cancel: &AtomicBool) -> 
             if node.flags & flags::SYSTEM_INFO != 0 {
                 continue;
             }
-            // A reparse point without the CLOUD flag is a link; the scanner applies the same rule to folders.
-            let link = node.flags & flags::REPARSE != 0 && node.flags & flags::CLOUD == 0;
+            let link = is_link(node.flags);
             if node.is_dir() {
                 if link {
                     continue;
@@ -103,6 +127,12 @@ pub(crate) fn select(view: View<'_>, options: &Options, cancel: &AtomicBool) -> 
                 if is_project(tree, id) {
                     out.project_folders.push(id);
                     continue;
+                }
+                // The chosen folders are reported by name, not counted here.
+                if node.flags & (flags::ERROR | flags::INCOMPLETE) != 0
+                    && roots.binary_search(&id).is_err()
+                {
+                    out.unlisted_folders += 1;
                 }
                 stack.extend(tree.children(id));
                 continue;
@@ -137,7 +167,7 @@ pub(crate) fn select(view: View<'_>, options: &Options, cancel: &AtomicBool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tesela_model::{Batch, EntryData, FinishOptions, TreeBuilder};
+    use tesela_model::{Batch, EntryData, FinishOptions, Tree, TreeBuilder};
 
     /// The flags the scanner sets for files that cannot be created in a test, such as synced ones.
     #[test]
@@ -198,6 +228,8 @@ mod tests {
             "App.sln",
             "APP.SLN",
             ".sln",
+            "App.slnx",
+            "APP.SLNX",
         ] {
             assert!(is_marker(name.as_bytes()), "{name}");
         }
@@ -206,11 +238,154 @@ mod tests {
             ".gitignore",
             "Cargo.lock",
             "package-lock.json",
-            "app.slnx",
+            "app.slnxx",
+            "app.sl",
             "sln",
             "go.mod.bak",
         ] {
             assert!(!is_marker(name.as_bytes()), "{name}");
         }
+    }
+
+    fn folder(flags_of: u16) -> EntryData {
+        EntryData {
+            flags: flags::DIR | flags_of,
+            ..EntryData::default()
+        }
+    }
+
+    fn sized(flags: u16) -> EntryData {
+        EntryData {
+            flags,
+            logical: 1000,
+            alloc: 4096,
+            ..EntryData::default()
+        }
+    }
+
+    /// Folders in every state the report tells apart. Some of them cannot be made in a test.
+    fn mixed_tree() -> Tree {
+        let mut builder = TreeBuilder::new();
+        let mut root = Batch::detached(0);
+        root.push(0, br"C:\data", folder(0));
+        builder.add_batch(root).unwrap();
+        let mut list = Batch::listing(0, 1);
+        for (name, entry) in [
+            ("plain", folder(0)),                 // 1
+            ("junction", folder(flags::REPARSE)), // 2
+            ("broken", folder(0)),                // 3
+            ("stopped", folder(0)),               // 4: never listed
+            ("proj", folder(0)),                  // 5
+            ("denied", folder(0)),                // 6
+            ("link", sized(flags::REPARSE)),      // 7
+        ] {
+            list.push(0, name.as_bytes(), entry);
+        }
+        builder.add_batch(list).unwrap();
+        let mut plain = Batch::listing(1, 8);
+        plain.push(1, b"x", sized(0));
+        plain.push(1, b"broken-too", folder(0)); // 9
+        plain.push(1, b"stopped-too", folder(0)); // 10: never listed
+        builder.add_batch(plain).unwrap();
+        builder.add_batch(Batch::failed(3, 5)).unwrap();
+        builder.add_batch(Batch::failed(9, 5)).unwrap();
+        let mut proj = Batch::listing(5, 11);
+        proj.push(5, b"Cargo.toml", sized(0));
+        builder.add_batch(proj).unwrap();
+        builder.add_batch(Batch::listing(6, 12)).unwrap();
+        builder.finish(&FinishOptions::new(0))
+    }
+
+    fn id(tree: &Tree, path: &str) -> NodeId {
+        path.split('/').fold(tree.root(), |parent, name| {
+            tree.child_by_name(parent, name.as_bytes()).expect(name)
+        })
+    }
+
+    #[test]
+    fn roots_that_give_nothing_and_folders_not_listed_are_reported() {
+        let tree = mixed_tree();
+        let denied = id(&tree, "denied");
+        let mut options = Options::new(vec![]);
+        options.min_size = 1;
+        options.excluded = Some(std::sync::Arc::new(move |n| n == denied));
+        let mut run = |roots: &[&str]| {
+            options.roots = roots
+                .iter()
+                .map(|r| if r.is_empty() { 0 } else { id(&tree, r) })
+                .collect();
+            select(View::new(&tree, None), &options, &AtomicBool::new(false))
+        };
+
+        let s = run(&["junction", "broken", "stopped", "proj", "denied", "link"]);
+        let mut expected = vec![
+            (id(&tree, "junction"), RootRejection::Link),
+            (id(&tree, "broken"), RootRejection::Unreadable),
+            (id(&tree, "proj"), RootRejection::Project),
+            (denied, RootRejection::Denied),
+            (id(&tree, "link"), RootRejection::Link),
+        ];
+        expected.sort_unstable_by_key(|r| r.0);
+        assert_eq!(s.rejected_roots, expected);
+        // A folder that was not listed is still looked in, and said to be partial.
+        assert_eq!(s.partial_roots, [id(&tree, "stopped")]);
+        assert_eq!((s.unlisted_folders, s.links), (0, 0));
+
+        let s = run(&[""]);
+        assert!(s.rejected_roots.is_empty() && s.partial_roots.is_empty());
+        // broken, stopped and the two inside plain.
+        assert_eq!(s.unlisted_folders, 4);
+        assert_eq!(s.links, 1);
+
+        // Chosen folders are named, not counted, even when another root contains them.
+        let s = run(&["", "stopped", "broken"]);
+        assert_eq!(s.partial_roots, [id(&tree, "stopped")]);
+        assert_eq!(
+            s.rejected_roots,
+            [(id(&tree, "broken"), RootRejection::Unreadable)]
+        );
+        assert_eq!(s.unlisted_folders, 2);
+    }
+
+    #[test]
+    fn project_folders_are_sorted_after_a_cancellation() {
+        let mut builder = TreeBuilder::new();
+        let mut root = Batch::detached(0);
+        root.push(0, br"C:\data", folder(0));
+        builder.add_batch(root).unwrap();
+        let mut list = Batch::listing(0, 1);
+        for name in ["a", "b", "c"] {
+            list.push(0, name.as_bytes(), folder(0));
+        }
+        builder.add_batch(list).unwrap();
+        // Children are listed largest first and walked from the end: these sizes make the walk meet `c`, `b`, `a`.
+        for (dir, base, name, alloc) in [
+            (1, 4, "big", 65_536),
+            (2, 5, ".git", 8192),
+            (3, 6, ".git", 4096),
+        ] {
+            let mut inside = Batch::listing(dir, base);
+            let entry = EntryData {
+                alloc,
+                ..EntryData::default()
+            };
+            inside.push(dir, name.as_bytes(), entry);
+            builder.add_batch(inside).unwrap();
+        }
+        let tree = builder.finish(&FinishOptions::new(0));
+
+        // Cancelled when the walk reaches `a`, after it met `c` and `b`.
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let (flag, last) = (cancel.clone(), id(&tree, "a"));
+        let mut options = Options::new(vec![0]);
+        options.excluded = Some(std::sync::Arc::new(move |n| {
+            if n == last {
+                flag.store(true, Ordering::Relaxed);
+            }
+            false
+        }));
+        let s = select(View::new(&tree, None), &options, &cancel);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(s.project_folders, [id(&tree, "b"), id(&tree, "c")]);
     }
 }

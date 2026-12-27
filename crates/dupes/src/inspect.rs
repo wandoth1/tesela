@@ -10,6 +10,8 @@ const ATTR_REPARSE_POINT: u32 = 0x0000_0400;
 const ATTR_OFFLINE: u32 = 0x0000_1000;
 const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
 const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+/// Any of these says that the contents are not (all) on the disk.
+const ATTR_CLOUD_ONLY: u32 = ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS;
 
 /// FILETIME (100 ns units since 1601) of 1970-01-01.
 const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
@@ -45,13 +47,32 @@ pub(crate) fn attribute_verdict(attrs: u32, reparse_tag: u32) -> Result<(), Skip
     if attrs & ATTR_REPARSE_POINT != 0 && reparse_tag & !0xF000 != 0x9000_001A {
         return Err(SkipReason::Link);
     }
-    if attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0 {
-        return Err(SkipReason::CloudOnly);
-    }
+    listing_verdict(attrs)?;
     if attrs & ATTR_SYSTEM != 0 {
         return Err(SkipReason::System);
     }
     Ok(())
+}
+
+/// What the directory entry alone already rules out. `RECALL_ON_OPEN` is only reported there, never by a handle.
+pub(crate) fn listing_verdict(attrs: u32) -> Result<(), SkipReason> {
+    if attrs & ATTR_CLOUD_ONLY != 0 {
+        return Err(SkipReason::CloudOnly);
+    }
+    Ok(())
+}
+
+/// The last component of a path.
+pub(crate) fn file_name(path: &[u16]) -> &[u16] {
+    path.rsplit(|&c| c == u16::from(b'\\'))
+        .next()
+        .unwrap_or(path)
+}
+
+/// Would a lookup read this name as a pattern? `<`, `>` and `"` are wildcards too.
+pub(crate) fn is_pattern(name: &[u16]) -> bool {
+    name.iter()
+        .any(|&c| [b'*', b'?', b'<', b'>', b'"'].map(u16::from).contains(&c))
 }
 
 /// Is this a regular, readable file with a usable identity? Returns that identity.
@@ -78,6 +99,11 @@ pub(crate) fn unchanged(before: &Facts, after: &Facts) -> bool {
     before.size == after.size
         && before.modified == after.modified
         && before.identity == after.identity
+}
+
+/// May what was read in between be trusted? The file is still readable, unchanged and has as many names as before.
+pub(crate) fn stayed(before: &Facts, after: &Facts) -> bool {
+    readable(after).is_ok() && unchanged(before, after) && before.links == after.links
 }
 
 /// FILETIME to the seconds the tree stores (the same conversion as the scanner).
@@ -278,6 +304,48 @@ mod tests {
                 ..f
             }
         ));
+    }
+
+    #[test]
+    fn what_must_hold_after_a_read() {
+        let f = facts();
+        assert!(stayed(&f, &f));
+        for after in [
+            Facts { links: 2, ..f },
+            Facts {
+                delete_pending: true,
+                ..f
+            },
+            Facts {
+                attrs: ARCHIVE | ATTR_SYSTEM,
+                ..f
+            },
+            Facts { size: 99, ..f },
+        ] {
+            assert!(!stayed(&f, &after), "{after:?}");
+        }
+    }
+
+    #[test]
+    fn a_listing_says_what_must_not_be_opened() {
+        for recall in [
+            ATTR_OFFLINE,
+            ATTR_RECALL_ON_OPEN,
+            ATTR_RECALL_ON_DATA_ACCESS,
+        ] {
+            assert_eq!(
+                listing_verdict(ARCHIVE | recall),
+                Err(SkipReason::CloudOnly)
+            );
+        }
+        assert_eq!(listing_verdict(ARCHIVE | ATTR_SYSTEM | PINNED), Ok(()));
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        // The `?` of the verbatim prefix is not part of the name.
+        assert_eq!(file_name(&wide(r"\\?\C:\a\b")), wide("b"));
+        assert!(!is_pattern(&wide("a.b c")));
+        for name in ["a*", "a?", "a<", "a>", "a\""] {
+            assert!(is_pattern(&wide(name)), "{name}");
+        }
     }
 
     #[test]

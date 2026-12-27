@@ -9,27 +9,35 @@
 //!    full hash.
 //!
 //! Every file is opened without following a link and without recalling cloud contents, and its size, attributes and
-//! identity are read through the handle before the first byte. Anything that does not check out is left out and counted
-//! by [`SkipReason`].
+//! identity are read through the handle before the first byte; they are checked again after the last one. For what the
+//! tree marks as cloud, the attributes in its directory entry are looked at before it is opened. Anything that does not
+//! check out is left out and counted by [`SkipReason`].
+//!
+//! Only the main data stream is compared: two files of a group may differ in their named streams.
 //!
 //! A [`Report`] is a snapshot, not a guarantee. Links are not followed at the file itself, but a folder above it that was
 //! replaced by a link after the scan is (two paths to one file are still counted once). A rewrite that keeps both size
-//! and last write time goes unnoticed. Whatever acts on a group must open, identify and compare its files again.
+//! and last write time goes unnoticed, and writes through a mapped file may not update the last write time. Whatever acts
+//! on a group must open, identify and compare its files again.
+//!
+//! Every kind of sharing is allowed when opening, but while a file is being read another program's exclusive open, or a
+//! rename of a folder above it, can fail.
 //!
 //! Nothing is written, but reading may update a file's last access time on volumes where Windows keeps it. Preventing
 //! that would need write-attribute access, which is deliberately not requested.
 //!
 //! # Project folders
 //! Their repeated files are there on purpose, so they are left out: a folder named `node_modules`, or one holding `.git`,
-//! `.hg`, `.svn`, `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `pom.xml` or a `*.sln`, with everything below
+//! `.hg`, `.svn`, `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `pom.xml`, a `*.sln` or a `*.slnx`, with everything below
 //! it. Only the chosen roots and what is below them are checked, never what is above a root: a home folder kept in git
 //! does not rule out the folders in it. A chosen root that is itself a project is left out. A chosen root inside a
 //! project is compared, also when another root contains that project: the explicit choice wins for its subtree.
 //!
 //! # Hard links
 //! Several names of one file count once. The tree keeps the size on only one of them (the first by path): if that one is
-//! outside the roots or left out, the file is not considered at all, even if another of its names is inside. This miss is
-//! accepted.
+//! outside the roots or left out, the file is not considered at all, even if another of its names is inside. A file
+//! rewritten through one of its other names can keep a stale size in the name the tree counts, and may then be missed
+//! (never opened, or left out as changed). Both misses are accepted.
 //!
 //! # What the caller must exclude
 //! This crate reads no environment variable, profile or known folder. The caller passes the folders to look in as
@@ -60,6 +68,9 @@ pub const DEFAULT_MIN_SIZE: u64 = 1 << 20;
 /// Default limit for [`Options::threads`].
 pub const MAX_DEFAULT_THREADS: usize = 4;
 
+/// Most threads that [`find`] starts, whatever [`Options::threads`] asks for.
+pub const MAX_THREADS: usize = 64;
+
 /// `min(4, available logical cores)`.
 pub fn default_threads() -> usize {
     std::thread::available_parallelism()
@@ -79,7 +90,7 @@ pub struct Options {
     pub roots: Vec<NodeId>,
     /// Smallest logical size to consider, in bytes. Empty files are never considered.
     pub min_size: u64,
-    /// Threads that read and hash.
+    /// Threads that read and hash, at most [`MAX_THREADS`].
     pub threads: usize,
     /// Denied nodes. It is asked about every node visited AND about every ancestor of each root; it runs on the caller's
     /// thread.
@@ -171,7 +182,7 @@ pub struct FileIdentity {
     pub file_id: u128,
 }
 
-/// A file of a group, as it was when its contents were read.
+/// A file of a group, as its handle described it after the last read of its contents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
     /// Node in the tree.
@@ -199,11 +210,17 @@ pub struct Group {
     pub hash: [u8; 32],
     /// Sorted by path.
     pub files: Vec<FileEntry>,
+    /// The volume of the files can share clusters between files (block cloning: ReFS, Dev Drive), or it could not be
+    /// asked. The copies may then already share their space, so [`Group::recoverable`] is only an upper
+    /// bound.
+    pub may_share_clusters: bool,
 }
 
 impl Group {
-    /// Space on disk that is freed at least by keeping one copy. A copy with other hard links ([`FileEntry::links`])
+    /// Bytes allocated to the copies that would go if one were kept. A copy with other hard links ([`FileEntry::links`])
     /// counts as 0, because removing its name frees nothing; of the resulting sizes, all but the largest are added up.
+    /// So it is the least that goes away whichever copy is kept, unless [`Group::may_share_clusters`]: then it is an
+    /// upper bound, not a guarantee. Sending files to the Recycle Bin frees nothing until it is emptied.
     pub fn recoverable(&self) -> u64 {
         let freed = || {
             self.files
@@ -271,6 +288,19 @@ impl Skipped {
     }
 }
 
+/// Why a chosen root gave nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootRejection {
+    /// [`Options::excluded`] rejects it or a folder above it.
+    Denied,
+    /// It is a link (a reparse point that is not a cloud item). Links are not followed.
+    Link,
+    /// It is a project folder.
+    Project,
+    /// The scan could not list it.
+    Unreadable,
+}
+
 /// Result of [`find`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -280,10 +310,14 @@ pub struct Report {
     /// Project folders found below the roots and left out (except any root chosen inside them): the first one met on
     /// each branch, sorted by id.
     pub project_folders: Vec<NodeId>,
-    /// Requested roots that were left out because they are themselves project folders, sorted by id.
-    pub roots_that_are_projects: Vec<NodeId>,
-    /// Requested roots that were left out because [`Options::excluded`] rejects them or a folder above them, sorted by id.
-    pub roots_denied: Vec<NodeId>,
+    /// Requested roots that gave nothing, each with the first reason found, sorted by id.
+    pub rejected_roots: Vec<(NodeId, RootRejection)>,
+    /// Requested roots that were compared although the scan did not finish listing them: their part of the report is
+    /// partial. Sorted by id.
+    pub partial_roots: Vec<NodeId>,
+    /// Folders below the roots that the scan could not list, or did not finish listing: files may be missing from the
+    /// comparison.
+    pub unlisted_folders: u64,
     /// The search was cancelled: there are no groups, and the other fields only cover what was seen.
     pub cancelled: bool,
 }
@@ -326,7 +360,7 @@ pub fn find(
     cancel: &AtomicBool,
 ) -> Result<Report, FindError> {
     progress.enter(Phase::Selecting, 0, 0);
-    let result = engine::run(view, options, progress, cancel);
+    let result = engine::run(view, options, progress, cancel, &engine::Hooks::default());
     progress.finish();
     result
 }
@@ -356,6 +390,7 @@ mod tests {
             size: 1,
             hash: [0; 32],
             files: allocs.iter().map(|&a| entry(a)).collect(),
+            may_share_clusters: false,
         };
         assert_eq!(group(&[4096, 4096]).recoverable(), 4096);
         assert_eq!(group(&[4096, 65_536, 8192]).recoverable(), 12_288);
@@ -376,6 +411,7 @@ mod tests {
                     ..entry(alloc)
                 })
                 .collect(),
+            may_share_clusters: false,
         };
         // Keeping the plain copy and removing the linked one frees nothing.
         assert_eq!(group(&[(4096, 2), (4096, 1)]).recoverable(), 0);

@@ -1,7 +1,12 @@
 //! A few scoped threads that share a list of jobs.
 
-use crate::FindError;
+use crate::{FindError, MAX_THREADS};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Threads started for `jobs` jobs when `asked` were asked for.
+fn workers(asked: usize, jobs: usize) -> usize {
+    asked.clamp(1, MAX_THREADS).min(jobs)
+}
 
 /// Runs `work` on every job with up to `threads` threads. Each thread has its own buffer of `buffer` bytes. The results
 /// come back in job order, so they do not depend on how the threads shared the work.
@@ -41,7 +46,7 @@ pub(crate) fn run<J: Sync, R: Send>(
 
     let mut results = std::thread::scope(|scope| {
         let mut handles = Vec::new();
-        for _ in 0..threads.max(1).min(jobs.len()) {
+        for _ in 0..workers(threads, jobs.len()) {
             match std::thread::Builder::new()
                 .name("tesela-dupes".into())
                 .spawn_scoped(scope, worker)
@@ -71,6 +76,15 @@ pub(crate) fn run<J: Sync, R: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_number_of_threads_is_bounded() {
+        assert_eq!(workers(0, 10), 1);
+        assert_eq!(workers(4, 10), 4);
+        assert_eq!(workers(4, 2), 2);
+        assert_eq!(workers(usize::MAX, 1_000_000), 64);
+        assert_eq!(workers(4, 0), 0);
+    }
 
     #[test]
     fn results_come_back_in_job_order() {
