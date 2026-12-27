@@ -2795,6 +2795,7 @@ dependencies = [
 name = "tesela-cleaner"
 version = "0.1.7"
 dependencies = [
+ "blake3",
  "crossbeam-deque",
  "dunce",
  "rustc-hash 2.1.5",
