@@ -171,7 +171,7 @@ impl Default for CleanFlow {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -556,13 +556,13 @@ impl CleanFlow {
 
 /// Should cleanup stop because no log could be created (M4)? Without a log, real cleanup is blocked. Dry-run mode and demo mode
 /// can continue because neither performs real cleanup or writes to the log.
-fn abort_without_log(has_log: bool, dry: bool, is_demo: bool) -> bool {
+pub(crate) fn abort_without_log(has_log: bool, dry: bool, is_demo: bool) -> bool {
     !has_log && !dry && !is_demo
 }
 
 /// Should elevated privileges block cleanup (E1)? Only real cleanup is blocked. Dry-run and demo modes can continue because
 /// they do not perform real cleanup, and scanning does not pass through this check.
-fn blocked_by_elevation(elevated: bool, dry: bool, is_demo: bool) -> bool {
+pub(crate) fn blocked_by_elevation(elevated: bool, dry: bool, is_demo: bool) -> bool {
     elevated && !dry && !is_demo
 }
 
@@ -601,7 +601,7 @@ fn has_capacity_unknown(fits: impl Iterator<Item = Fit>) -> bool {
         .any(|f| f == Fit::Unfit(UnfitReason::CapacityUnknown))
 }
 
-fn unfit_reason_key(r: UnfitReason) -> &'static str {
+pub(crate) fn unfit_reason_key(r: UnfitReason) -> &'static str {
     match r {
         UnfitReason::NoBin => "unfit-no-bin",
         UnfitReason::NukeOnDelete => "unfit-nuke",
@@ -674,7 +674,7 @@ fn group_header(ui: &mut Ui, env: &mut Env, icon: Icon, title: &str, size: &str)
     });
 }
 
-fn note_line(ui: &mut Ui, pal: &Palette, text: &str, warn: bool) {
+pub(crate) fn note_line(ui: &mut Ui, pal: &Palette, text: &str, warn: bool) {
     ui.add(
         egui::Label::new(RichText::new(text).size(13.0).color(if warn {
             pal.review

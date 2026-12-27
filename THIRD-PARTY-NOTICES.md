@@ -8,8 +8,8 @@ Icons: Fluent UI System Icons, Microsoft Corporation, MIT license.
 
 ## Licenses used
 
-- MIT License (161 component(s))
-- Apache License 2.0 (9 component(s))
+- MIT License (163 component(s))
+- Apache License 2.0 (11 component(s))
 - Unicode License v3 (7 component(s))
 - Boost Software License 1.0 (2 component(s))
 - ISC License (1 component(s))
@@ -866,6 +866,8 @@ Apache License
 Used by:
 
 - accesskit_winit 0.34.2 (https://github.com/AccessKit/accesskit)
+- blake3 1.8.9 (https://github.com/BLAKE3-team/BLAKE3)
+- constant_time_eq 0.6.2 (https://codeberg.org/cesarb/constant_time_eq)
 - dunce 1.0.5 (https://gitlab.com/kornelski/dunce)
 
 ```text
@@ -1905,6 +1907,41 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
+- cpufeatures 0.3.2 (https://github.com/RustCrypto/utils)
+
+```text
+Copyright (c) 2020-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+## MIT License
+
+Used by:
+
 - gpu-allocator 0.28.0 (https://github.com/Traverse-Research/gpu-allocator)
 
 ```text
@@ -2677,6 +2714,7 @@ Used by:
 
 - tesela-app 0.1.7 (https://github.com/wandoth1/tesela)
 - tesela-cleaner 0.1.7 (https://github.com/wandoth1/tesela)
+- tesela-dupes 0.1.7 (https://github.com/wandoth1/tesela)
 - tesela-layout 0.1.7 (https://github.com/wandoth1/tesela)
 - tesela-model 0.1.7 (https://github.com/wandoth1/tesela)
 - tesela-scanner 0.1.7 (https://github.com/wandoth1/tesela)
@@ -2686,13 +2724,13 @@ Used by:
 - accesskit_consumer 0.39.2 (https://github.com/AccessKit/accesskit)
 - accesskit_windows 0.35.2 (https://github.com/AccessKit/accesskit)
 - dpi 0.1.2 (https://github.com/rust-windowing/winit)
-- ecolor 0.38.0 (https://github.com/emilk/egui)
+- ecolor 0.38.1 (https://github.com/emilk/egui)
 - eframe 0.38.0 (https://github.com/emilk/egui/tree/main/crates/eframe)
 - egui-wgpu 0.38.0 (https://github.com/emilk/egui/tree/main/crates/egui-wgpu)
 - egui-winit 0.38.0 (https://github.com/emilk/egui/tree/main/crates/egui-winit)
-- egui 0.38.0 (https://github.com/emilk/egui)
-- emath 0.38.0 (https://github.com/emilk/egui/tree/main/crates/emath)
-- epaint 0.38.0 (https://github.com/emilk/egui/tree/main/crates/epaint)
+- egui 0.38.1 (https://github.com/emilk/egui)
+- emath 0.38.1 (https://github.com/emilk/egui/tree/main/crates/emath)
+- epaint 0.38.1 (https://github.com/emilk/egui/tree/main/crates/epaint)
 - fluent-langneg 0.13.1 (https://github.com/projectfluent/fluent-langneg-rs)
 - intl_pluralrules 7.0.2 (https://github.com/zbraniecki/pluralrules)
 - libm 0.2.16 (https://github.com/rust-lang/compiler-builtins)
@@ -2909,7 +2947,7 @@ SOFTWARE.
 
 Used by:
 
-- rustc-hash 2.1.4 (https://github.com/rust-lang/rustc-hash)
+- rustc-hash 2.1.5 (https://github.com/rust-lang/rustc-hash)
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -2949,9 +2987,9 @@ Used by:
 - proc-macro2 1.0.107 (https://github.com/dtolnay/proc-macro2)
 - quote 1.0.47 (https://github.com/dtolnay/quote)
 - rustc-hash 1.1.0 (https://github.com/rust-lang-nursery/rustc-hash)
-- serde 1.0.229 (https://github.com/serde-rs/serde)
-- serde_core 1.0.229 (https://github.com/serde-rs/serde)
-- serde_derive 1.0.229 (https://github.com/serde-rs/serde)
+- serde 1.0.230 (https://github.com/serde-rs/serde)
+- serde_core 1.0.230 (https://github.com/serde-rs/serde)
+- serde_derive 1.0.230 (https://github.com/serde-rs/serde)
 - serde_json 1.0.157 (https://github.com/serde-rs/json)
 - smol_str 0.2.2 (https://github.com/rust-analyzer/smol_str)
 - syn 2.0.119 (https://github.com/dtolnay/syn)

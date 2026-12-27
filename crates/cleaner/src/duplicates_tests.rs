@@ -1338,3 +1338,35 @@ fn a_writable_view_with_no_handle_left_is_refused() {
     assert_eq!(f.shell.ops(), 0);
     drop(views);
 }
+
+#[test]
+fn the_preview_describes_the_plan_and_a_simulated_approval_runs_nothing() {
+    use crate::{Backend, DupApproval};
+    let f = fixture();
+    let (keep, send, g) = pair(&f.sb, "a", 1);
+    let approval =
+        Backend::approve_duplicates(&f.c, std::slice::from_ref(&g), &Basket::new(), &no_cancel());
+    let preview = approval.preview();
+    let plan = approve(&f, &[g]);
+    assert_eq!(*preview, plan.preview());
+    assert_eq!(preview.groups, 1);
+    assert_eq!(preview.items.len(), 1);
+    assert_eq!(preview.items[0].path, send);
+    assert_eq!(preview.items[0].group, 0);
+    assert_eq!(preview.bytes(), plan.bytes());
+    assert_eq!(preview.bytes_to_read, plan.bytes_to_read());
+    assert!(preview.unfit.is_empty() && preview.rejected.is_empty());
+
+    // The same description, without the plan: nothing to execute.
+    let simulated = DupApproval::simulated(preview.clone());
+    let r = Backend::execute_duplicates(
+        &f.c,
+        &simulated,
+        &Basket::new(),
+        &options(&f.sb),
+        &Progress::new(),
+    );
+    assert!(matches!(r, Err(ExecError::NeedsReconfirm(_))), "{r:?}");
+    assert!(keep.exists() && send.exists());
+    assert_eq!(f.shell.ops(), 0);
+}

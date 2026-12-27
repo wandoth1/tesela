@@ -13,7 +13,9 @@ mod shell;
 
 use cli::Screen;
 use config::MIN_SIZE;
-use tesela_ui::{CleanStart, DemoOptions, MapStart, Options, StartScreen, TeselaUi, TransportRef};
+use tesela_ui::{
+    CleanStart, DemoOptions, DupStart, MapStart, Options, StartScreen, TeselaUi, TransportRef,
+};
 
 fn main() -> eframe::Result {
     // FIRST, before parsing arguments and before eframe or wgpu loads anything by name: restrict DLL search to System32
@@ -114,6 +116,10 @@ fn main() -> eframe::Result {
         (true, Screen::Recs) => StartScreen::Clean(CleanStart::Recommendations),
         (true, Screen::Confirm) => StartScreen::Clean(CleanStart::Confirm),
         (true, Screen::Summary) => StartScreen::Clean(CleanStart::Summary),
+        (true, Screen::Duplicates) => StartScreen::Duplicates(DupStart::Setup),
+        (true, Screen::DuplicatesResults) => StartScreen::Duplicates(DupStart::Results),
+        (true, Screen::DuplicatesConfirm) => StartScreen::Duplicates(DupStart::Confirm),
+        (true, Screen::DuplicatesSummary) => StartScreen::Duplicates(DupStart::Summary),
         (true, Screen::Map | Screen::List) => StartScreen::Map(MapStart {
             list: cli.screen == Screen::List,
             open: cli.open.clone(),

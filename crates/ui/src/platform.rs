@@ -7,14 +7,23 @@
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::Foundation::{FALSE, TRUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FALSE, FILETIME, INVALID_HANDLE_VALUE, SYSTEMTIME, TRUE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetLogicalDrives,
+    GetVolumeInformationW, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+    STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+};
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Fonts, ILFree, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC,
@@ -87,6 +96,105 @@ fn wide_path(p: &Path) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+/// Does the disk that holds `path` pay a seek penalty (a spinning disk)? Asks the volume device for
+/// `StorageDeviceSeekPenaltyProperty` with no access rights, which needs no elevation. `None` when `path` does not start
+/// with a drive letter or Windows does not say (network drives, some USB bridges and virtual disks).
+pub fn seek_penalty(path: &Path) -> Option<bool> {
+    let text = path.to_string_lossy();
+    let text = text.strip_prefix("\\\\?\\").unwrap_or(&text);
+    let mut chars = text.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+    if chars.next() != Some(':') {
+        return None;
+    }
+    let device = wide(&format!("\\\\.\\{letter}:"));
+    // SAFETY: `device` is NUL-terminated; no access is requested and every optional pointer is null.
+    let handle = unsafe {
+        CreateFileW(
+            device.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR {
+        Version: 0,
+        Size: 0,
+        IncursSeekPenalty: false,
+    };
+    let size = std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32;
+    let mut got = 0u32;
+    // SAFETY: `handle` is open; the input and output buffers are valid for the sizes given, and there is no overlapped
+    // structure.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            std::ptr::from_ref(&query).cast(),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            std::ptr::from_mut(&mut answer).cast(),
+            size,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: `handle` was opened above and is closed once.
+    unsafe { CloseHandle(handle) };
+    (ok != FALSE && got >= size).then_some(answer.IncursSeekPenalty)
+}
+
+/// Year, month and day of `unix` seconds in UTC (proleptic Gregorian calendar).
+pub fn utc_date(unix: i64) -> (i64, u32, u32) {
+    let days = unix.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// Year, month and day of `unix` seconds in the user's time zone; UTC if Windows cannot convert it.
+pub fn local_date(unix: i64) -> (i64, u32, u32) {
+    // 100 ns intervals between 1601-01-01 and 1970-01-01.
+    const EPOCH: i64 = 116_444_736_000_000_000;
+    let ticks = unix.saturating_mul(10_000_000).saturating_add(EPOCH).max(0) as u64;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    // SAFETY: an all-zero `SYSTEMTIME` is a valid value (plain integers).
+    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call.
+    if unsafe { FileTimeToSystemTime(&ft, &mut utc) } == FALSE {
+        return utc_date(unix);
+    }
+    // SAFETY: a null time zone means the current one; both structures are valid.
+    if unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } == FALSE {
+        return utc_date(unix);
+    }
+    (
+        i64::from(local.wYear),
+        u32::from(local.wMonth),
+        u32::from(local.wDay),
+    )
 }
 
 /// System fonts folder (`SHGetKnownFolderPath(FOLDERID_Fonts)`), or `None` if Windows doesn't provide it.
@@ -859,6 +967,31 @@ mod tests {
         assert_eq!(q.used_percent(), 75);
         let z = DriveInfo { total: 0, ..d };
         assert_eq!(z.used_percent(), 0);
+    }
+
+    #[test]
+    fn the_media_query_answers_without_elevation_and_ignores_paths_without_a_letter() {
+        // Only the media type of the disk that holds %TEMP% is asked; nothing is listed or read.
+        let _ = seek_penalty(&std::env::temp_dir());
+        assert_eq!(seek_penalty(Path::new("\\\\?\\Volume{0}\\")), None);
+        assert_eq!(seek_penalty(Path::new("relative")), None);
+        assert_eq!(seek_penalty(Path::new("")), None);
+    }
+
+    #[test]
+    fn dates_come_out_of_unix_seconds() {
+        assert_eq!(utc_date(0), (1970, 1, 1));
+        assert_eq!(utc_date(-1), (1969, 12, 31));
+        assert_eq!(utc_date(951_782_400), (2000, 2, 29));
+        assert_eq!(utc_date(1_760_000_000), (2025, 10, 9));
+        // The local date is at most one day away from the UTC one.
+        for t in [0i64, 951_782_400, 1_760_000_000] {
+            let l = local_date(t);
+            assert!(
+                [utc_date(t - 86_400), utc_date(t), utc_date(t + 86_400)].contains(&l),
+                "{t}: {l:?}"
+            );
+        }
     }
 
     static TEST_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

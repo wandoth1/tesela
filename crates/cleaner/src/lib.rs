@@ -31,7 +31,7 @@ pub mod sys;
 mod testutil;
 pub mod volume;
 
-pub use backend::Backend;
+pub use backend::{Backend, DupApproval};
 pub use basket::{AddOutcome, Basket, BatchKind, Source};
 pub use engine::{Mode, StatsSnapshot};
 pub use exec::{
