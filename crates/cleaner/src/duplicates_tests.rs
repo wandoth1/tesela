@@ -24,6 +24,7 @@ const ROOMY: u64 = 1 << 40;
 struct Shell {
     bin: PathBuf,
     max: Mutex<Option<u64>>,
+    used: Mutex<u64>,
     /// Delete permanently instead of moving.
     nuke: AtomicBool,
     ops: Mutex<Vec<Vec<PathBuf>>>,
@@ -76,7 +77,7 @@ impl RecycleShell for Shell {
     fn bin_room(&self, _root: &Path) -> BinRoom {
         BinRoom {
             max: *self.max.lock().unwrap(),
-            used: Some(0),
+            used: Some(*self.used.lock().unwrap()),
         }
     }
     fn is_bin_path(&self, p: &Path) -> bool {
@@ -127,6 +128,7 @@ fn fixture() -> Fixture {
     let shell = Arc::new(Shell {
         bin: sb.long("FakeBin"),
         max: Mutex::new(Some(ROOMY)),
+        used: Mutex::new(0),
         nuke: AtomicBool::new(false),
         ops: Mutex::new(Vec::new()),
     });
@@ -405,10 +407,8 @@ fn approval_leaves_out_what_must_not_be_sent() {
         },
     });
     let reparse = sb.path("Docs/many/reparse.bin");
-    let has_reparse = make_reparse_file(&reparse, 3000);
-    if has_reparse {
-        g.send.push(copy(&sb.long("Docs/many/reparse.bin")));
-    }
+    assert!(make_reparse_file(&reparse, 3000), "needs NTFS");
+    g.send.push(copy(&sb.long("Docs/many/reparse.bin")));
     groups.push(g);
     // The only kept copy is gone, or is in the Recycle Bin.
     let (keep, _, g) = pair(sb, "gone", 6);
@@ -446,9 +446,7 @@ fn approval_leaves_out_what_must_not_be_sent() {
     ] {
         assert_eq!(why(rel), (reason, None), "{rel}");
     }
-    if has_reparse {
-        assert_eq!(why("many/reparse.bin").0, Reparse);
-    }
+    assert_eq!(why("many/reparse.bin"), (Reparse, None));
     assert_eq!(why("gone/send.bin"), (KeptUnavailable, Some(Missing)));
     assert_eq!(
         why("binned/send.bin"),
@@ -548,6 +546,18 @@ fn what_does_not_fit_stays_whatever_the_options_say() {
         "{r:?}"
     );
     assert!(send.exists());
+}
+
+#[test]
+fn a_bin_that_has_filled_up_since_leaves_the_copy() {
+    let f = fixture();
+    let (keep, send, g) = pair(&f.sb, "a", 1);
+    let plan = approve(&f, &[g]);
+    *f.shell.used.lock().unwrap() = ROOMY;
+    let rep = run(&f, &plan);
+    assert_eq!(status(&rep, "a/send.bin"), not_sent(DupReason::NoRoom));
+    assert!(keep.exists() && send.exists());
+    assert_eq!(f.shell.ops(), 0);
 }
 
 #[test]
