@@ -14,6 +14,7 @@ use crate::recycle::bintest::{BinGuard, bin_usable, ids, is_mine};
 use crate::roots::Roots;
 use crate::rules::CategoryId;
 use crate::testutil::{Sandbox, bin_lock, make_reparse_file};
+use std::ffi::c_void;
 use std::fs;
 use std::sync::atomic::AtomicUsize;
 use tesela_scanner::BrowserRoots;
@@ -27,6 +28,10 @@ struct Shell {
     used: Mutex<u64>,
     /// Delete permanently instead of moving.
     nuke: AtomicBool,
+    /// Move another file that was put at the path.
+    swap: AtomicBool,
+    /// Move, without saying where to.
+    hide: AtomicBool,
     ops: Mutex<Vec<Vec<PathBuf>>>,
 }
 
@@ -59,8 +64,16 @@ impl RecycleShell for Shell {
                 recycle::BinState::Deleted
             } else {
                 let dest = self.bin.join(format!("R{op}-{i}"));
+                if self.swap.load(Ordering::SeqCst) {
+                    fs::rename(&item.path, item.path.with_extension("taken")).unwrap();
+                    fs::write(&item.path, b"another file").unwrap();
+                }
                 fs::rename(&item.path, &dest).unwrap();
-                recycle::BinState::InBin(dest)
+                if self.hide.load(Ordering::SeqCst) {
+                    recycle::BinState::InBinUnknownPath
+                } else {
+                    recycle::BinState::InBin(dest)
+                }
             };
             if core.post_delete(name, 0, state) {
                 break;
@@ -130,6 +143,8 @@ fn fixture() -> Fixture {
         max: Mutex::new(Some(ROOMY)),
         used: Mutex::new(0),
         nuke: AtomicBool::new(false),
+        swap: AtomicBool::new(false),
+        hide: AtomicBool::new(false),
         ops: Mutex::new(Vec::new()),
     });
     let c = Cleaner::new(roots).with_shell(shell.clone());
@@ -193,7 +208,7 @@ fn options(sb: &Sandbox) -> ExecOptions {
 }
 
 fn run(f: &Fixture, plan: &DupPlan) -> DupReport {
-    f.c.execute_duplicates(plan, &options(&f.sb), &Progress::new())
+    f.c.execute_duplicates(plan, &Basket::new(), &options(&f.sb), &Progress::new())
         .unwrap()
 }
 
@@ -259,7 +274,9 @@ fn sends_the_other_copies_and_keeps_one() {
 
     let opts = options(&f.sb);
     let progress = Progress::new();
-    let rep = f.c.execute_duplicates(&plan, &opts, &progress).unwrap();
+    let rep =
+        f.c.execute_duplicates(&plan, &Basket::new(), &opts, &progress)
+            .unwrap();
     assert_eq!(status(&rep, "a/one.bin"), DupStatus::Recycled);
     assert_eq!(status(&rep, "b/two.bin"), DupStatus::Recycled);
     assert!(keep.exists() && !one.exists() && !two.exists());
@@ -310,7 +327,9 @@ fn a_dry_run_touches_nothing() {
         ..ExecOptions::default()
     };
     let progress = Progress::new();
-    let rep = f.c.execute_duplicates(&plan, &opts, &progress).unwrap();
+    let rep =
+        f.c.execute_duplicates(&plan, &Basket::new(), &opts, &progress)
+            .unwrap();
     assert!(rep.dry_run);
     assert_eq!(status(&rep, "a/send.bin"), DupStatus::WouldRecycle);
     assert_eq!(rep.copies[0].kept.as_deref(), Some(keep.as_path()));
@@ -333,12 +352,16 @@ fn elevated_or_without_a_log_nothing_runs() {
     let mut f = fixture();
     let (keep, send, g) = pair(&f.sb, "a", 1);
     let plan = approve(&f, &[g]);
-    let r =
-        f.c.execute_duplicates(&plan, &ExecOptions::default(), &Progress::new());
+    let r = f.c.execute_duplicates(
+        &plan,
+        &Basket::new(),
+        &ExecOptions::default(),
+        &Progress::new(),
+    );
     assert!(matches!(r, Err(ExecError::LogRequired)), "{r:?}");
     f.c = f.c.with_elevation(Arc::new(Elevated));
     let r =
-        f.c.execute_duplicates(&plan, &options(&f.sb), &Progress::new());
+        f.c.execute_duplicates(&plan, &Basket::new(), &options(&f.sb), &Progress::new());
     assert!(matches!(r, Err(ExecError::Elevated)), "{r:?}");
     assert!(keep.exists() && send.exists());
     assert_eq!(f.shell.ops(), 0);
@@ -402,7 +425,7 @@ fn approval_leaves_out_what_must_not_be_sent() {
     g.send.push(DupCopy {
         path: PathBuf::from(r"\\<server>\share\remote.bin"),
         identity: FileIdentity {
-            volume_serial: 1,
+            volume_serial: copy(&keep).identity.volume_serial,
             file_id: 2,
         },
     });
@@ -530,7 +553,9 @@ fn what_does_not_fit_stays_whatever_the_options_say() {
         ..options(&f.sb)
     };
     let progress = Progress::new();
-    let rep = f.c.execute_duplicates(&plan, &opts, &progress).unwrap();
+    let rep =
+        f.c.execute_duplicates(&plan, &Basket::new(), &opts, &progress)
+            .unwrap();
     assert_eq!(
         status(&rep, "a/send.bin"),
         not_sent(DupReason::DoesNotFit(UnfitReason::TooBig))
@@ -540,7 +565,8 @@ fn what_does_not_fit_stays_whatever_the_options_say() {
     assert_eq!(progress.bytes_hashed.load(Ordering::Relaxed), 0);
     // A plan made when it fitted is not executed once it no longer does, and the other way round.
     *f.shell.max.lock().unwrap() = Some(ROOMY);
-    let r = f.c.execute_duplicates(&plan, &opts, &Progress::new());
+    let r =
+        f.c.execute_duplicates(&plan, &Basket::new(), &opts, &Progress::new());
     assert!(
         matches!(&r, Err(ExecError::NeedsReconfirm(v)) if v.len() == 1),
         "{r:?}"
@@ -579,6 +605,11 @@ fn a_permanent_deletion_by_the_shell_stops_everything() {
     assert_eq!(f.shell.ops(), 1);
     assert!(pairs.iter().all(|p| p.0.exists()));
     assert!(pairs.iter().skip(1).all(|p| p.1.exists()));
+    assert!(rep.deleted_bytes >= 3000);
+    let text = fs::read_to_string(rep.log_path.unwrap()).unwrap();
+    let said = format!("definitivo {} B;", rep.deleted_bytes);
+    assert!(text.contains(&said), "{text}");
+    assert!(text.contains("borrados por la shell 1;"), "{text}");
 }
 
 #[test]
@@ -649,7 +680,7 @@ fn the_next_kept_copy_protects_the_group_when_the_first_fails() {
     fs::write(&first, contents(2, 3000)).unwrap();
     let progress = Progress::new();
     let rep =
-        f.c.execute_duplicates(&plan, &options(&f.sb), &progress)
+        f.c.execute_duplicates(&plan, &Basket::new(), &options(&f.sb), &progress)
             .unwrap();
     assert_eq!(status(&rep, "send.bin"), DupStatus::Recycled);
     assert_eq!(rep.copies[0].kept.as_deref(), Some(second.as_path()));
@@ -699,7 +730,7 @@ fn a_copy_that_changed_after_approval_is_not_sent() {
 
     let progress = Progress::new();
     let rep =
-        f.c.execute_duplicates(&plan, &options(&f.sb), &progress)
+        f.c.execute_duplicates(&plan, &Basket::new(), &options(&f.sb), &progress)
             .unwrap();
     drop((open, writer));
     use DupReason::*;
@@ -886,7 +917,7 @@ fn cancelling_stops_before_the_next_copy_goes() {
     let p = progress.clone();
     let hook = test_hooks::install(two.clone(), move |_| p.cancel());
     let rep =
-        f.c.execute_duplicates(&plan, &options(&f.sb), &progress)
+        f.c.execute_duplicates(&plan, &Basket::new(), &options(&f.sb), &progress)
             .unwrap();
     drop(hook);
     assert!(rep.cancelled);
@@ -907,16 +938,17 @@ fn cancelling_stops_before_the_next_copy_goes() {
     let p = progress.clone();
     let _hook = test_hooks::install_before_pre_delete(f.sb.long("Docs"), move |_| p.cancel());
     let rep =
-        f.c.execute_duplicates(&plan, &options(&f.sb), &progress)
+        f.c.execute_duplicates(&plan, &Basket::new(), &options(&f.sb), &progress)
             .unwrap();
     assert_eq!(rep.recycled, GROUP_BATCH as u64);
     assert_eq!(rep.not_sent, 1);
     assert!(pairs[GROUP_BATCH].1.exists());
 }
 
-/// With the real shell: the guard handle (no write sharing) must let it move the copy, and the move must be verified.
+/// With the real shell: the guard handles (no write sharing) must let it move two copies in one operation, leave the kept
+/// copy alone, and each move must be verified.
 #[test]
-fn the_real_shell_moves_a_guarded_copy_to_the_recycle_bin() {
+fn the_real_shell_moves_guarded_copies_to_the_recycle_bin() {
     let _lock = bin_lock();
     if !bin_usable() {
         return;
@@ -926,15 +958,383 @@ fn the_real_shell_moves_a_guarded_copy_to_the_recycle_bin() {
         let sb = Sandbox::new();
         let uuid = sb.uuid();
         let _guard = BinGuard { uuid: uuid.clone() };
-        let c = Cleaner::new(roots(&sb)).with_bin_filter(Arc::new(move |i| is_mine(i, &uuid)));
-        let (keep, send, g) = pair(&sb, "a", 1);
-        let plan = c.approve_duplicates(&[g], &Basket::new(), &no_cancel());
-        assert_eq!(plan.copies(), 1, "{plan:?}");
+        let owner = uuid.clone();
+        let c = Cleaner::new(roots(&sb)).with_bin_filter(Arc::new(move |i| is_mine(i, &owner)));
+        let data = contents(1, 3000);
+        let keep = file(&sb, "Docs/keep.bin", &data);
+        let one = file(&sb, "Docs/one.bin", &data);
+        let two = file(&sb, "Docs/two.bin", &data);
+        let g = group(&data, &[&keep], &[&one, &two]);
+        let plan = c.approve_duplicates(std::slice::from_ref(&g), &Basket::new(), &no_cancel());
+        assert_eq!(plan.copies(), 2, "{plan:?}");
         let rep = c
-            .execute_duplicates(&plan, &options(&sb), &Progress::new())
+            .execute_duplicates(&plan, &Basket::new(), &options(&sb), &Progress::new())
             .unwrap();
-        assert_eq!(status(&rep, "a/send.bin"), DupStatus::Recycled, "{rep:?}");
-        assert!(keep.exists() && !send.exists());
+        for name in ["one.bin", "two.bin"] {
+            assert_eq!(status(&rep, name), DupStatus::Recycled, "{rep:?}");
+        }
+        assert!(!one.exists() && !two.exists());
+        assert_eq!(fs::read(&keep).unwrap(), data);
+        assert_eq!(copy(&keep), g.keep[0]);
+        // One operation took both.
+        let text = fs::read_to_string(rep.log_path.unwrap()).unwrap();
+        let intents: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("recycle-begin"))
+            .collect();
+        assert_eq!(intents.len(), 1, "{text}");
+        assert!(intents[0].contains("one.bin") && intents[0].contains("two.bin"));
+        // Both are in the Bin as themselves; nothing else of this test is.
+        let mine: Vec<_> = recycle::list_bin()
+            .unwrap()
+            .into_iter()
+            .filter(|i| is_mine(i, &uuid))
+            .collect();
+        assert_eq!(mine.len(), 2);
+        for sent in &g.send {
+            assert!(mine.iter().any(|i| i.data_id == Some(sent.identity)));
+        }
     }
-    assert_eq!(ids(), before, "only this test's item was added, and purged");
+    assert_eq!(
+        ids(),
+        before,
+        "only this test's items were added, and purged"
+    );
+}
+
+#[test]
+fn a_kept_copy_named_another_way_in_the_basket_rejects_its_group() {
+    let mut f = fixture();
+    let data = contents(1, 3000);
+    let keep = file(&f.sb, "Docs/real folder name/kept copy.bin", &data);
+    let send = file(&f.sb, "Docs/send.bin", &data);
+    f.sb.junction("Docs/alias", "Docs/real folder name");
+    let alias = f.sb.long("Docs/alias").join("kept copy.bin");
+    let g = group(&data, &[&keep], &[&send]);
+    let rejected = |g: &DupGroup, named: &Path| {
+        let mut b = Basket::new();
+        let added = b.add_path(named.to_path_buf(), f.c.protection());
+        assert!(matches!(added, AddOutcome::Added { .. }), "{added:?}");
+        let plan =
+            f.c.approve_duplicates(std::slice::from_ref(g), &b, &no_cancel());
+        assert!(plan.is_empty(), "{}", named.display());
+        assert_eq!(plan.rejected()[0].reason, DupReason::KeptInBasket);
+    };
+    // The basket names the file through a link above it.
+    rejected(&g, &alias);
+    // The request does: only the comparison of the final path can see it.
+    let through = group(&data, &[&alias], &[&send]);
+    rejected(&through, &keep);
+    // The basket has the short (8.3) name, where the volume gives one.
+    let short = short_name(&keep);
+    if short != keep {
+        rejected(&g, &short);
+    }
+}
+
+fn short_name(p: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut out = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated; `out` is writable for the length given.
+    let n = unsafe { GetShortPathNameW(wide.as_ptr(), out.as_mut_ptr(), 1024) };
+    assert!(n > 0 && n < 1024);
+    PathBuf::from(std::ffi::OsString::from_wide(&out[..n as usize]))
+}
+
+#[test]
+fn the_basket_is_checked_again_before_each_group_is_locked() {
+    let f = fixture();
+    let (keep, send, g) = pair(&f.sb, "added-later", 1);
+    let (_, other_send, other) = pair(&f.sb, "other", 2);
+    let plan = approve(&f, &[g, other]);
+    assert_eq!(plan.copies(), 2);
+    let mut basket = Basket::new();
+    basket.add_path(keep.clone(), f.c.protection());
+    let progress = Progress::new();
+    let rep =
+        f.c.execute_duplicates(&plan, &basket, &options(&f.sb), &progress)
+            .unwrap();
+    assert_eq!(
+        status(&rep, "added-later/send.bin"),
+        not_sent(DupReason::KeptInBasket)
+    );
+    assert_eq!(status(&rep, "other/send.bin"), DupStatus::Recycled);
+    assert!(keep.exists() && send.exists() && !other_send.exists());
+    assert_eq!(progress.bytes_hashed.load(Ordering::Relaxed), 6000);
+    assert_eq!(progress.bytes_to_hash.load(Ordering::Relaxed), 6000);
+}
+
+/// There is one volume to test on, so "another volume" is claimed by the request.
+#[test]
+fn a_kept_copy_only_protects_copies_on_its_own_volume() {
+    let f = fixture();
+    let data = contents(1, 3000);
+    let keep = file(&f.sb, "Docs/keep.bin", &data);
+    let near = file(&f.sb, "Docs/near.bin", &data);
+    let far = file(&f.sb, "Docs/far.bin", &data);
+    let mut g = group(&data, &[&keep], &[&near, &far]);
+    g.send[1].identity.volume_serial ^= 1;
+    let plan = approve(&f, std::slice::from_ref(&g));
+    assert_eq!((plan.copies(), plan.groups()), (1, 1));
+    assert_eq!(plan.rejected()[0].reason, DupReason::OtherVolume);
+    assert_eq!(plan.rejected()[0].path, far);
+    // A kept copy on that volume that cannot be used says why.
+    let mut gone = g.keep[0].clone();
+    gone.identity.volume_serial ^= 1;
+    gone.identity.file_id ^= 0x5555_0000;
+    g.keep.push(gone);
+    let plan = approve(&f, &[g]);
+    assert_eq!(plan.copies(), 1);
+    assert_eq!(plan.rejected()[0].reason, DupReason::KeptUnavailable);
+    assert_eq!(plan.rejected()[0].kept_problem, Some(DupReason::Changed));
+}
+
+#[test]
+fn a_log_that_fails_stops_the_run() {
+    let f = fixture();
+    let pairs: Vec<_> = (0..=GROUP_BATCH)
+        .map(|i| pair(&f.sb, &format!("g{i}"), i as u8))
+        .collect();
+    let groups: Vec<DupGroup> = pairs.iter().map(|p| p.2.clone()).collect();
+    let plan = approve(&f, &groups);
+    // Room for the first line only: the note about the first kept copy fails.
+    let log = LogWriter::create_failing_after(&f.sb.path("logs"), false, 120).unwrap();
+    let opts = ExecOptions {
+        log: Some(Arc::new(log)),
+        ..ExecOptions::default()
+    };
+    let progress = Progress::new();
+    let rep =
+        f.c.execute_duplicates(&plan, &Basket::new(), &opts, &progress)
+            .unwrap();
+    assert!(rep.log_failed && !rep.cancelled);
+    assert!(progress.is_cancelled());
+    assert_eq!(rep.not_sent, pairs.len() as u64);
+    assert_eq!(f.shell.ops(), 0);
+    // Nothing more was read after the failure: one kept copy.
+    assert_eq!(progress.bytes_hashed.load(Ordering::Relaxed), 3000);
+    assert!(pairs.iter().all(|p| p.0.exists() && p.1.exists()));
+}
+
+#[test]
+fn a_change_after_the_intent_line_is_still_seen() {
+    let f = fixture();
+    let data = contents(1, 3000);
+    let keep = file(&f.sb, "Docs/keep.bin", &data);
+    let one = file(&f.sb, "Docs/one.bin", &data);
+    let two = file(&f.sb, "Docs/two.bin", &data);
+    let plan = approve(&f, &[group(&data, &[&keep], &[&one, &two])]);
+    let _hook = test_hooks::install_after_intent(one.clone(), touch_metadata);
+    let rep = run(&f, &plan);
+    assert_eq!(status(&rep, "one.bin"), not_sent(DupReason::Changed));
+    assert_eq!(status(&rep, "two.bin"), DupStatus::Recycled);
+    assert!(one.exists() && !two.exists());
+    assert_eq!(*f.shell.ops.lock().unwrap(), [vec![two]]);
+    let text = fs::read_to_string(rep.log_path.unwrap()).unwrap();
+    let intent = text.lines().find(|l| l.contains("recycle-begin")).unwrap();
+    assert!(intent.contains("one.bin"), "{intent}");
+}
+
+#[test]
+fn a_copy_that_stops_fitting_while_it_is_read_stays() {
+    for dry_run in [false, true] {
+        let f = fixture();
+        let (keep, send, g) = pair(&f.sb, "a", 1);
+        let plan = approve(&f, &[g]);
+        let shell = f.shell.clone();
+        let _hook = test_hooks::install_after_verified(send.clone(), move |_| {
+            *shell.max.lock().unwrap() = Some(1000);
+        });
+        let opts = ExecOptions {
+            dry_run,
+            allow_unfit_permanent: true,
+            ..options(&f.sb)
+        };
+        let rep =
+            f.c.execute_duplicates(&plan, &Basket::new(), &opts, &Progress::new())
+                .unwrap();
+        assert_eq!(
+            status(&rep, "a/send.bin"),
+            not_sent(DupReason::DoesNotFit(UnfitReason::TooBig)),
+            "dry run {dry_run}"
+        );
+        assert!(keep.exists() && send.exists());
+        assert_eq!(f.shell.ops(), 0);
+    }
+    // Noticed before anything is read, the request has to be approved again.
+    let f = fixture();
+    let (_, send, g) = pair(&f.sb, "a", 1);
+    let plan = approve(&f, &[g]);
+    *f.shell.max.lock().unwrap() = Some(1000);
+    let r =
+        f.c.execute_duplicates(&plan, &Basket::new(), &options(&f.sb), &Progress::new());
+    assert!(
+        matches!(&r, Err(ExecError::NeedsReconfirm(v)) if v.len() == 1),
+        "{r:?}"
+    );
+    assert!(send.exists());
+}
+
+#[test]
+fn a_shell_that_moves_something_else_or_hides_where_is_reported() {
+    let f = fixture();
+    let (keep, send, g) = pair(&f.sb, "a", 1);
+    let plan = approve(&f, &[g]);
+    f.shell.swap.store(true, Ordering::SeqCst);
+    let rep = run(&f, &plan);
+    assert_eq!(status(&rep, "a/send.bin"), DupStatus::RecycledOther);
+    assert_eq!((rep.recycled, rep.recycled_other), (0, 1));
+    assert!(rep.copies[0].removed.is_empty());
+    assert!(keep.exists() && send.with_extension("taken").exists());
+    let text = fs::read_to_string(rep.log_path.unwrap()).unwrap();
+    assert!(text.contains("otro objeto en la papelera 1;"), "{text}");
+
+    let f = fixture();
+    let pairs: Vec<_> = (0..=GROUP_BATCH)
+        .map(|i| pair(&f.sb, &format!("g{i}"), i as u8))
+        .collect();
+    let groups: Vec<DupGroup> = pairs.iter().map(|p| p.2.clone()).collect();
+    let plan = approve(&f, &groups);
+    f.shell.hide.store(true, Ordering::SeqCst);
+    let rep = run(&f, &plan);
+    assert_eq!(status(&rep, "g0/send.bin"), DupStatus::Unverified);
+    assert_eq!(status(&rep, "g1/send.bin"), not_sent(DupReason::Stopped));
+    let last = format!("g{GROUP_BATCH}/send.bin");
+    assert_eq!(status(&rep, &last), not_sent(DupReason::Stopped));
+    assert_eq!(rep.stop_reason, Some(StopReason::Unverified));
+    assert_eq!(f.shell.ops(), 1);
+    let text = fs::read_to_string(rep.log_path.unwrap()).unwrap();
+    assert!(text.contains("sin verificar 1"), "{text}");
+}
+
+#[test]
+fn contents_are_read_while_nobody_can_write_the_file() {
+    let f = fixture();
+    let (keep, send, g) = pair(&f.sb, "a", 1);
+    let plan = approve(&f, &[g]);
+    let tries = Arc::new(Mutex::new(Vec::new()));
+    let _hooks: Vec<_> = [keep, send]
+        .into_iter()
+        .map(|p| {
+            let tries = tries.clone();
+            test_hooks::install_while_hashing(p, move |p| {
+                tries.lock().unwrap().push(can_write(p));
+            })
+        })
+        .collect();
+    let rep = run(&f, &plan);
+    assert_eq!(status(&rep, "a/send.bin"), DupStatus::Recycled);
+    assert_eq!(*tries.lock().unwrap(), [false, false]);
+}
+
+#[test]
+fn a_dry_run_notices_a_change_too() {
+    // 0: while the copy is read. 1: after it was verified, before it is measured again.
+    for stage in 0..2 {
+        let f = fixture();
+        let (_, send, g) = pair(&f.sb, "a", 1);
+        let plan = approve(&f, &[g]);
+        let _hook = match stage {
+            0 => test_hooks::install_while_hashing(send.clone(), touch_metadata),
+            _ => test_hooks::install_after_verified(send.clone(), touch_metadata),
+        };
+        let opts = ExecOptions {
+            dry_run: true,
+            ..ExecOptions::default()
+        };
+        let rep =
+            f.c.execute_duplicates(&plan, &Basket::new(), &opts, &Progress::new())
+                .unwrap();
+        assert_eq!(
+            status(&rep, "a/send.bin"),
+            not_sent(DupReason::Changed),
+            "stage {stage}"
+        );
+        assert!(send.exists());
+    }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateFileMappingW(
+        file: *mut c_void,
+        attributes: *const c_void,
+        protect: u32,
+        size_high: u32,
+        size_low: u32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn MapViewOfFile(
+        mapping: *mut c_void,
+        access: u32,
+        offset_high: u32,
+        offset_low: u32,
+        bytes: usize,
+    ) -> *mut c_void;
+    fn UnmapViewOfFile(base: *const c_void) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+}
+
+/// A writable view of a whole file, whose file and mapping handles are already closed.
+struct View(*mut c_void);
+
+impl View {
+    fn of(p: &Path) -> View {
+        use std::os::windows::io::AsRawHandle;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(p)
+            .unwrap();
+        // SAFETY: the file handle is live; no attributes or name; PAGE_READWRITE over the file's current size.
+        let mapping = unsafe {
+            CreateFileMappingW(
+                file.as_raw_handle().cast(),
+                std::ptr::null(),
+                4,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert!(!mapping.is_null());
+        // SAFETY: `mapping` was just created; FILE_MAP_WRITE over all of it.
+        let view = unsafe { MapViewOfFile(mapping, 2, 0, 0, 0) };
+        // SAFETY: closed only here; the view keeps the section alive.
+        unsafe { CloseHandle(mapping) };
+        assert!(!view.is_null());
+        View(view)
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        // SAFETY: the address `MapViewOfFile` returned, unmapped once.
+        unsafe { UnmapViewOfFile(self.0) };
+    }
+}
+
+#[test]
+fn a_writable_view_with_no_handle_left_is_refused() {
+    let f = fixture();
+    let (kept_viewed, _, first) = pair(&f.sb, "kept", 1);
+    let (_, copy_viewed, second) = pair(&f.sb, "copy", 2);
+    let plan = approve(&f, &[first, second]);
+    let views = [View::of(&kept_viewed), View::of(&copy_viewed)];
+    for p in [&kept_viewed, &copy_viewed] {
+        let refused = |r: Result<sys::Handle, sys::Win32>| r.err() == Some(sys::SHARING_VIOLATION);
+        assert!(refused(sys::open_guard_deny_write(p)), "guard");
+        assert!(refused(sys::open_kept(p)), "kept lock");
+    }
+    let rep = run(&f, &plan);
+    assert_eq!(
+        status(&rep, "kept/send.bin"),
+        not_sent(DupReason::KeptUnavailable)
+    );
+    assert_eq!(rep.copies[0].kept_problem, Some(DupReason::InUse));
+    assert_eq!(status(&rep, "copy/send.bin"), not_sent(DupReason::InUse));
+    assert_eq!(f.shell.ops(), 0);
+    drop(views);
 }

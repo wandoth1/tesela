@@ -970,6 +970,13 @@ impl Cleaner {
                             results.insert(it.id, (status, st));
                             continue;
                         }
+                        if let Some(c) = contents
+                            && let Err((status, o)) = c.still_fits(shell, it)
+                        {
+                            emit(it, None, 0, o);
+                            results.insert(it.id, (status, st));
+                            continue;
+                        }
                         emit(it, Some(p.identity), p.links, Outcome::WouldRecycle);
                         st.bytes = p.disk;
                         st.logical = p.logical;
@@ -981,6 +988,20 @@ impl Cleaner {
                         results.insert(it.id, (status, st));
                     }
                 }
+            }
+            // Duplicates only: all of this chunk's contents have now been read, which can take long, since fit was decided.
+            if let Some(c) = contents {
+                slots.retain(|s| {
+                    s.as_ref()
+                        .is_some_and(|(it, _)| match c.still_fits(shell, it) {
+                            Ok(()) => true,
+                            Err((status, o)) => {
+                                emit(it, None, 0, o);
+                                results.insert(it.id, (status, StatsSnapshot::default()));
+                                false
+                            }
+                        })
+                });
             }
             // 2. Group by volume (in arrival order) and submit one operation at a time.
             let mut buckets: Vec<(Option<PathKey>, Option<PathBuf>, VecDeque<usize>)> = Vec::new();
@@ -1174,6 +1195,10 @@ impl Cleaner {
                         }
                         drop(entries);
                         continue;
+                    }
+                    #[cfg(test)]
+                    for (_, p) in &entries {
+                        crate::engine::test_hooks::after_intent(&p.path);
                     }
                     // A3-M1: the final check before the shell. If the monitor saw a change inside the directory since measurement,
                     // the measurement is stale: do not submit it ("changed since approval"). A directory runs alone; in the
@@ -1514,7 +1539,11 @@ impl Cleaner {
         // Duplicate copies: from here on nobody can write the file, so its contents are read now.
         let watch = match contents {
             Some(c) => match c.verify(it, &held) {
-                Ok(w) => Some(Arc::new(w)),
+                Ok(w) => {
+                    #[cfg(test)]
+                    crate::engine::test_hooks::after_verified(&it.path);
+                    Some(Arc::new(w))
+                }
                 Err((status, o)) => return Prepared::Rejected(status, o),
             },
             None => None,

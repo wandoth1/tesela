@@ -5,15 +5,20 @@
 //! and BLAKE3 hash, the copies to keep and the copies to send. Nothing here finds duplicates, and nothing in a request is
 //! trusted: every file is opened and compared again.
 //!
-//! **Recycle Bin only.** A copy is never deleted permanently, whatever the options say: this module hands its items only
-//! to the Recycle Bin half of the executor, and a [`DupPlan`] cannot be given to [`Cleaner::execute`]. What does not fit
-//! stays in place. If the shell deletes something anyway, sending stops as it does for the basket.
+//! **Recycle Bin only.** Nothing here ever asks for a permanent deletion, whatever the options say: this module hands its
+//! items only to the Recycle Bin half of the executor, and a [`DupPlan`] cannot be given to [`Cleaner::execute`]. What does
+//! not fit stays in place. The shell can still delete on its own: that is detected afterwards
+//! (`DeletedUnexpectedly`) and sending stops, as it does for the basket.
 //!
 //! # At least one copy is kept
 //! Before any copy of a group is touched, one of its kept copies is opened with `FILE_SHARE_READ` only (nobody can write,
 //! rename or delete it, nor rename a folder above it), identified, and hashed whole; the hash must be the group's. That
 //! handle is held until the last copy of the group has been judged. If the first kept copy fails, the next one is tried;
 //! if none passes, the group is not touched. Groups are locked [`GROUP_BATCH`] at a time.
+//!
+//! A kept copy only protects copies on its own volume (the identity's volume serial). A group with a kept copy that the
+//! basket would delete is not touched: the basket is compared at approval and again just before the group is locked, so
+//! [`Cleaner::execute_duplicates`] must be given the basket as it is then.
 //!
 //! # Order of checks for each copy
 //! 1. Without opening its contents: the directory entry does not say cloud-only; it is a file, not a link, has one name.
@@ -22,7 +27,8 @@
 //!    through a mapped view whose handle was closed. From here until the copy is judged nobody can write it.
 //! 4. Through a reading handle that must be that same object: no named stream other than `Zone.Identifier`, and the whole contents
 //!    hashed; the hash must be the kept copy's. Size, last write and change time are taken before and after.
-//! 5. Just before the shell, and again in `PreDeleteItem`: identity, and size, last write and change time unmoved.
+//! 5. Just before the shell, and again in `PreDeleteItem`: identity, and size, last write and change time unmoved. Once the
+//!    contents have been read, which can take long, the Recycle Bin fit (size, path, policy) is read again too.
 //!
 //! The hash comes after the guard, so a writer cannot slip in between them: one that wrote earlier is in the hash, and one
 //! that comes later is refused.
@@ -39,7 +45,7 @@ use crate::basket::{Basket, Source};
 use crate::engine::{Outcome, RootStatus, StatsSnapshot, UnitSpec};
 use crate::exec::{
     ExecError, ExecOptions, ItemReport, ItemStatus, MAX_REJECTED_NOTES, Phase, Progress,
-    RecycleFail, Removed, Report, StopReason, VolumeDelta, free_space, measured,
+    RecycleFail, RecycleShell, Removed, Report, StopReason, VolumeDelta, free_space, measured,
 };
 use crate::paths::PathKey;
 use crate::plan::{Cleaner, Fit, PlanItem, UnfitReason, path_units};
@@ -90,6 +96,8 @@ pub enum DupReason {
     RepeatedIdentity,
     /// A kept copy is in the basket, under something in it, or under the folder of a category in it.
     KeptInBasket,
+    /// No kept copy of its group is on its volume.
+    OtherVolume,
     /// No kept copy could be locked and verified (the report says what happened to the first one).
     KeptUnavailable,
     /// A kept copy is inside a Recycle Bin.
@@ -187,12 +195,14 @@ impl DupPlan {
         self.fitting().next().is_none()
     }
 
-    /// Groups with at least one copy to send.
+    /// Groups of the request with at least one copy to send.
     pub fn groups(&self) -> usize {
         self.groups
             .iter()
             .filter(|g| g.send.iter().any(|i| !i.is_unfit()))
-            .count()
+            .map(|g| g.request)
+            .collect::<HashSet<_>>()
+            .len()
     }
 
     /// Copies that would be sent.
@@ -205,7 +215,8 @@ impl DupPlan {
         self.fitting().map(PlanItem::bytes).sum()
     }
 
-    /// Bytes of contents that execution will read again: each copy, and one kept copy per group.
+    /// Bytes of contents that execution will read again: each copy, and one kept copy per group (and volume). More is read
+    /// if a kept copy fails and the next one is tried.
     pub fn bytes_to_read(&self) -> u64 {
         self.groups
             .iter()
@@ -279,6 +290,8 @@ pub struct DupReport {
     pub deleted_unexpectedly: u64,
     pub recycled_other: u64,
     pub unverified: u64,
+    /// Bytes on disk, as approved, of the copies in `deleted_unexpectedly`.
+    pub deleted_bytes: u64,
     /// As in [`Report`].
     pub freed_now: Option<i64>,
     pub volumes: Vec<VolumeDelta>,
@@ -319,6 +332,10 @@ fn refusal(reason: DupReason) -> (ItemStatus, Outcome) {
         DupReason::InUse => (ItemStatus::NotRecycled(RecycleFail::InUse), Outcome::InUse),
         DupReason::Cancelled => (
             ItemStatus::Root(RootStatus::Cancelled),
+            Outcome::NotRecycled,
+        ),
+        DupReason::DoesNotFit(_) => (
+            ItemStatus::NotRecycled(RecycleFail::NoRoom),
             Outcome::NotRecycled,
         ),
         DupReason::HardLinked | DupReason::NamedStream | DupReason::StreamsUnknown => (
@@ -398,6 +415,7 @@ fn plain_streams(h: &sys::Handle) -> Result<(), DupReason> {
 /// progress.
 fn hash_whole(
     h: &sys::Handle,
+    path: &Path,
     size: u64,
     progress: &Progress,
     read: &mut u64,
@@ -418,7 +436,11 @@ fn hash_whole(
         hasher.update(&buf[..n]);
         *read += n as u64;
         progress.bytes_hashed.fetch_add(n as u64, Ordering::Relaxed);
+        #[cfg(test)]
+        crate::engine::test_hooks::while_hashing(path);
     }
+    #[cfg(not(test))]
+    let _ = path;
     if *read != size {
         return Err(DupReason::DifferentContents);
     }
@@ -460,6 +482,22 @@ impl ContentCheck<'_> {
             return Err(self.refuse(it.id, DupReason::HardLinked));
         }
         Ok(())
+    }
+
+    /// Fit was decided before any contents were read: read it again (registry and policy) for a verified copy.
+    pub(crate) fn still_fits(
+        &self,
+        shell: &dyn RecycleShell,
+        it: &PlanItem,
+    ) -> Result<(), (ItemStatus, Outcome)> {
+        match shell.fit_deep(
+            &it.path,
+            it.estimate.recycle_charge(),
+            it.estimate.max_path as usize,
+        ) {
+            Fit::Fits => Ok(()),
+            Fit::Unfit(r) => Err(self.refuse(it.id, DupReason::DoesNotFit(r))),
+        }
     }
 
     /// With the guard handle `held` open (nobody can write the file): checks it, hashes it and returns the watch over its
@@ -509,7 +547,7 @@ impl ContentCheck<'_> {
             return Err(DupReason::Changed);
         }
         plain_streams(&reader)?;
-        if hash_whole(&reader, want.size, self.progress, read)? != want.hash {
+        if hash_whole(&reader, path, want.size, self.progress, read)? != want.hash {
             return Err(DupReason::DifferentContents);
         }
         check(sys::meta(held).map_err(identity_reason)?)?;
@@ -518,6 +556,14 @@ impl ContentCheck<'_> {
         }
         Ok(sys::DirWatch::over_file(held.clone(), before))
     }
+}
+
+/// What stays the same for every batch of a run.
+struct Run<'a> {
+    opts: &'a ExecOptions,
+    progress: &'a Arc<Progress>,
+    sink: Option<Arc<crate::engine::EventSink>>,
+    in_basket: &'a dyn Fn(&Path) -> bool,
 }
 
 /// The lock of a group's kept copy. Dropping it lets the file go.
@@ -554,23 +600,41 @@ fn see(copy: &DupCopy, size: u64) -> Result<Seen, DupReason> {
 }
 
 impl Cleaner {
-    /// Would executing `basket` delete the file at `key`?
-    fn in_basket(&self, basket: &Basket) -> impl Fn(&Path) -> bool {
-        let mut category_roots = Vec::new();
+    /// Would executing `basket` delete the file at `path`? The basket's paths are compared as written and as the files
+    /// they name (long names, links in folders above); one that cannot be resolved is compared as written only.
+    fn in_basket<'a>(&self, basket: &'a Basket) -> impl Fn(&Path) -> bool + use<'a> {
+        let resolve = |p: &Path| {
+            let h = sys::open_for_query_no_recall(p).ok()?;
+            sys::final_path(&h).ok().map(|f| PathKey::new(&f))
+        };
+        // What is deleted with everything under it, and folders of which only the contents are.
+        let mut roots = Vec::new();
+        let mut contents = Vec::new();
         for source in basket.sources() {
-            if let Source::Category(id) = source {
+            match source {
                 // Also the roots that are rejected now, and whatever their minimum age: when in doubt, the group stays.
-                for check in self.roots.category_root_checks(*id) {
-                    category_roots.push(PathKey::new(&check.raw));
-                    if let Ok(root) = check.result {
-                        category_roots.push(PathKey::new(&root.path));
+                Source::Category(id) => {
+                    for check in self.roots.category_root_checks(*id) {
+                        roots.push(PathKey::new(&check.raw));
+                        roots.extend(resolve(&check.raw));
+                        if let Ok(root) = check.result {
+                            roots.push(PathKey::new(&root.path));
+                        }
                     }
                 }
+                Source::Path(p) => roots.extend(resolve(p)),
+                Source::ContentsOf(p) => contents.extend(resolve(p)),
+                // What is already in a Recycle Bin is never a kept copy.
+                Source::EmptyBin => {}
             }
         }
         move |path: &Path| {
             let key = PathKey::new(path);
-            basket.covers(&key) || category_roots.iter().any(|r| key.is_same_or_under(r))
+            basket.covers(&key)
+                || roots.iter().any(|r| key.is_same_or_under(r))
+                || contents
+                    .iter()
+                    .any(|r| key != *r && key.is_same_or_under(r))
         }
     }
 
@@ -623,6 +687,8 @@ impl Cleaner {
             }
             let mut keep = Vec::new();
             let mut problem = None;
+            // Volumes on which a kept copy failed, with what happened to it.
+            let mut failed = Vec::new();
             for c in &g.keep {
                 let seen = see(c, g.size).and_then(|s| {
                     if self.shell.is_bin_path(&s.path) {
@@ -638,6 +704,7 @@ impl Cleaner {
                     }),
                     Err(r) => {
                         problem.get_or_insert(r);
+                        failed.push((c.identity.volume_serial, r));
                     }
                 }
             }
@@ -650,27 +717,47 @@ impl Cleaner {
                 reject_all(&mut plan, DupReason::KeptUnavailable, problem);
                 continue;
             }
-            let mut send = Vec::new();
+            // One planned group per volume: a kept copy only protects the copies on its own.
+            let mut volumes: Vec<(u64, Vec<PlanItem>)> = Vec::new();
             for c in &g.send {
-                match self.approve_copy(c, g.size, next_id) {
-                    Ok(item) => {
-                        next_id += 1;
-                        send.push(item);
+                let volume = c.identity.volume_serial;
+                let refused = if keep.iter().any(|k| k.identity.volume_serial == volume) {
+                    match self.approve_copy(c, g.size, next_id) {
+                        Ok(item) => {
+                            next_id += 1;
+                            match volumes.iter_mut().find(|(v, _)| *v == volume) {
+                                Some((_, send)) => send.push(item),
+                                None => volumes.push((volume, vec![item])),
+                            }
+                            None
+                        }
+                        Err(reason) => Some((reason, None)),
                     }
-                    Err(reason) => plan.rejected.push(DupRejected {
+                } else {
+                    Some(match failed.iter().find(|(v, _)| *v == volume) {
+                        Some(&(_, r)) => (DupReason::KeptUnavailable, Some(r)),
+                        None => (DupReason::OtherVolume, None),
+                    })
+                };
+                if let Some((reason, kept_problem)) = refused {
+                    plan.rejected.push(DupRejected {
                         group: request,
                         path: c.path.clone(),
                         reason,
-                        kept_problem: None,
-                    }),
+                        kept_problem,
+                    });
                 }
             }
-            if !send.is_empty() {
+            for (volume, send) in volumes {
                 plan.groups.push(PlannedGroup {
                     request,
                     size: g.size,
                     hash: g.hash,
-                    keep,
+                    keep: keep
+                        .iter()
+                        .filter(|k| k.identity.volume_serial == volume)
+                        .cloned()
+                        .collect(),
                     send,
                 });
             }
@@ -784,7 +871,7 @@ impl Cleaner {
         if self.shell.is_bin_path(&path) {
             return Err(DupReason::InRecycleBin);
         }
-        if hash_whole(&h, g.size, progress, read)? != g.hash {
+        if hash_whole(&h, &copy.path, g.size, progress, read)? != g.hash {
             return Err(DupReason::DifferentContents);
         }
         check()?;
@@ -795,11 +882,17 @@ impl Cleaner {
     /// `progress`. `opts.allow_unfit_permanent` and `opts.allow_local_mail_permanent` have no effect: nothing is ever
     /// deleted permanently.
     ///
+    /// `basket` must be the live one, as it is now: a group with a kept copy it covers is not touched, whatever it held at
+    /// approval.
+    ///
     /// The same gates as [`Cleaner::execute`] apply (never elevated, never without a usable log), and Recycle Bin fit is
-    /// recalculated first ([`ExecError::NeedsReconfirm`] with the ids of the copies whose fit changed).
+    /// recalculated first. [`ExecError::NeedsReconfirm`], with the ids of the copies whose fit changed, means that the
+    /// request has to be approved again. While contents are read the phase is [`Phase::Recycling`], and
+    /// `progress.bytes_to_hash` grows if a second kept copy has to be tried.
     pub fn execute_duplicates(
         &self,
         plan: &DupPlan,
+        basket: &Basket,
         opts: &ExecOptions,
         progress: &Arc<Progress>,
     ) -> Result<DupReport, ExecError> {
@@ -865,7 +958,13 @@ impl Cleaner {
             }
         }
         let before = free_space(&roots);
-        let sink = opts.log.as_ref().map(|l| l.sink());
+        let in_basket = self.in_basket(basket);
+        let run = Run {
+            opts,
+            progress,
+            sink: opts.log.as_ref().map(|l| l.sink()),
+            in_basket: &in_basket,
+        };
         // What the recycling code accumulates across batches (safety stop, shell error).
         let mut shell = Report {
             dry_run: opts.dry_run,
@@ -874,7 +973,7 @@ impl Cleaner {
 
         for batch in plan.groups.chunks(GROUP_BATCH) {
             progress.set_phase(Phase::Recycling);
-            self.duplicate_batch(batch, opts, progress, sink.clone(), &mut shell, &mut report);
+            self.duplicate_batch(batch, &run, &mut shell, &mut report);
         }
 
         progress.set_phase(Phase::Verifying);
@@ -901,8 +1000,15 @@ impl Cleaner {
             l.write_note(
                 "summary",
                 &format!(
-                    "definitivo 0 B; papelera {} B; liberado ahora {:?}; duplicados enviados {}; sin enviar {}",
-                    report.recycled_bytes, report.freed_now, report.recycled, report.not_sent
+                    "definitivo {} B; papelera {} B; liberado ahora {:?}; duplicados enviados {}; sin enviar {}; borrados por la shell {}; otro objeto en la papelera {}; sin verificar {}",
+                    report.deleted_bytes,
+                    report.recycled_bytes,
+                    report.freed_now,
+                    report.recycled,
+                    report.not_sent,
+                    report.deleted_unexpectedly,
+                    report.recycled_other,
+                    report.unverified
                 ),
             );
             let _ = l.sync();
@@ -918,12 +1024,11 @@ impl Cleaner {
     fn duplicate_batch(
         &self,
         batch: &[PlannedGroup],
-        opts: &ExecOptions,
-        progress: &Arc<Progress>,
-        sink: Option<Arc<crate::engine::EventSink>>,
+        run: &Run<'_>,
         shell: &mut Report,
         report: &mut DupReport,
     ) {
+        let (opts, progress) = (run.opts, run.progress);
         let mut locks: Vec<Kept> = Vec::with_capacity(batch.len());
         let mut items: Vec<&PlanItem> = Vec::new();
         // For each item: its group in the request and, once locked, the kept copy.
@@ -952,6 +1057,9 @@ impl Cleaner {
                 } else if progress.is_cancelled() {
                     forget(progress, g.size);
                     Some((DupReason::Cancelled, None))
+                } else if g.keep.iter().any(|c| (run.in_basket)(&c.path)) {
+                    forget(progress, g.size);
+                    Some((DupReason::KeptInBasket, None))
                 } else {
                     match self.lock_kept(g, progress) {
                         Ok(kept) => {
@@ -1007,7 +1115,14 @@ impl Cleaner {
             read: Mutex::default(),
         };
         let done = shell.items.len();
-        self.recycle_items(&items, opts, progress, sink, shell, Some(&check));
+        self.recycle_items(
+            &items,
+            opts,
+            progress,
+            run.sink.clone(),
+            shell,
+            Some(&check),
+        );
         for it in &items {
             if !lock(&check.read).contains(&it.id) {
                 forget(progress, check.wants.get(&it.id).map_or(0, |w| w.size));
@@ -1021,6 +1136,11 @@ impl Cleaner {
             let status = dup_status(ir, reasons.get(&ir.id).copied());
             if matches!(status, DupStatus::Recycled | DupStatus::WouldRecycle) {
                 report.recycled_bytes += ir.stats.bytes;
+            } else if status == DupStatus::DeletedUnexpectedly {
+                report.deleted_bytes += items
+                    .iter()
+                    .find(|i| i.id == ir.id)
+                    .map_or(0, |i| i.estimate.bytes);
             }
             let c = DupCopyReport {
                 group: *group,

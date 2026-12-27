@@ -800,8 +800,9 @@ pub fn open_for_query_no_recall(path: &Path) -> Result<Handle, Win32> {
 }
 
 /// The guard handle of a duplicate copy: the access of [`open_path_for_rename`], sharing read and delete but NOT write.
-/// While it is open nobody can open the file to write it, and the shell can still move it. Opening it fails with
-/// [`SHARING_VIOLATION`] if anyone already has write access, including through a mapped view whose handle was closed.
+/// While it is open nobody can open the file to write it. Opening it fails with [`SHARING_VIOLATION`] if anyone already has
+/// write access, including through a mapped view whose handle was closed. It shares delete so that the shell can move the
+/// file; that the real shell does so with this guard held is NOT confirmed until its test has run (PLAN.md §3.12).
 pub fn open_guard_deny_write(path: &Path) -> Result<Handle, Win32> {
     open_flags(
         path,

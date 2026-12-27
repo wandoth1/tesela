@@ -1531,6 +1531,30 @@ pub(crate) mod test_hooks {
         install_at(1, root, f)
     }
 
+    /// Stage 3: after the Recycle Bin intent line is written, before the executor's last check.
+    pub fn install_after_intent(
+        root: PathBuf,
+        f: impl Fn(&Path) + Send + Sync + 'static,
+    ) -> HookGuard {
+        install_at(3, root, f)
+    }
+
+    /// Stage 4: while the contents of a duplicate (copy or kept) are being read, after each block.
+    pub fn install_while_hashing(
+        root: PathBuf,
+        f: impl Fn(&Path) + Send + Sync + 'static,
+    ) -> HookGuard {
+        install_at(4, root, f)
+    }
+
+    /// Stage 5: after a duplicate copy's contents were verified, before it is measured again.
+    pub fn install_after_verified(
+        root: PathBuf,
+        f: impl Fn(&Path) + Send + Sync + 'static,
+    ) -> HookGuard {
+        install_at(5, root, f)
+    }
+
     fn install_at(
         stage: u8,
         root: PathBuf,
@@ -1581,6 +1605,18 @@ pub(crate) mod test_hooks {
 
     pub fn before_shell(p: &Path) {
         run(1, p);
+    }
+
+    pub fn after_intent(p: &Path) {
+        run(3, p);
+    }
+
+    pub fn while_hashing(p: &Path) {
+        run(4, p);
+    }
+
+    pub fn after_verified(p: &Path) {
+        run(5, p);
     }
 }
 
