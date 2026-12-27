@@ -759,7 +759,7 @@ pub const CLOUD_ONLY_ATTRIBUTES: u32 = 0x0000_1000 | 0x0004_0000 | 0x0040_0000;
 /// Attributes of the directory entry at `path`, looked up in its folder WITHOUT opening it.
 pub fn listing_attributes(path: &Path) -> Result<u32, Win32> {
     // A lookup reads these characters as a pattern, and could describe another entry.
-    let pattern = |c: u16| [b'*', b'?', b'<', b'>', b'"'].map(u16::from).contains(&c);
+    let pattern = |c: u16| b"*?<>\"".map(u16::from).contains(&c);
     if path
         .file_name()
         .is_none_or(|n| n.encode_wide().any(pattern))
