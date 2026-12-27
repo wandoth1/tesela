@@ -6,7 +6,7 @@
 //! old, so the histograms and map colors look just like on a real disk.
 
 use crate::platform::{DriveInfo, DriveKind};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use tesela_model::{Batch, EntryData, FinishOptions, Tree, TreeBuilder, flags};
 
 const GIB: u64 = 1 << 30;
@@ -169,6 +169,53 @@ fn files(
             file(&format!("{prefix}{:04}.{ext}", i + 1), alloc, days)
         })
         .collect()
+}
+
+/// The files the simulated duplicate search pairs (same size and extension, from 1 MB) get the names copies have:
+/// the same one in another folder, or "name (1)". Only names change, never a figure. `AppData` and the modules of
+/// projects are not searched.
+fn name_copies(
+    spec: &mut Spec,
+    folders: &mut usize,
+    originals: &mut HashMap<(u64, String), (String, usize)>,
+) {
+    let Spec::Dir { kids, .. } = spec else {
+        return;
+    };
+    let here = *folders;
+    *folders += 1;
+    let mut taken: HashSet<String> = kids.iter().map(|k| k.name().to_string()).collect();
+    for kid in kids {
+        match kid {
+            Spec::File { name, alloc, .. } => {
+                // As `emit` gives the logical size.
+                let size = *alloc - *alloc / 40;
+                let Some((stem, ext)) = name.rsplit_once('.').filter(|_| size >= MIB) else {
+                    continue;
+                };
+                let key = (size, ext.to_lowercase());
+                let Some((original, folder)) = originals.get(&key) else {
+                    originals.insert(key, (name.clone(), here));
+                    continue;
+                };
+                let copy = if *folder != here && !taken.contains(original) {
+                    original.clone()
+                } else {
+                    let (stem, ext) = original.rsplit_once('.').unwrap_or((stem, ext));
+                    (1..)
+                        .map(|i| format!("{stem} ({i}).{ext}"))
+                        .find(|n| !taken.contains(n))
+                        .expect("a free number")
+                };
+                taken.insert(copy.clone());
+                *name = copy;
+            }
+            Spec::Dir { name, .. } if name != "AppData" && name != "node_modules" => {
+                name_copies(kid, folders, originals);
+            }
+            Spec::Dir { .. } => {}
+        }
+    }
 }
 
 /// Data from the fictitious user's browsers, with HIS real caches (`Cache`, `Code Cache`, `cache2`) and his profile
@@ -611,11 +658,13 @@ fn build_spec(rng: &mut Rng, variant: Variant) -> Spec {
         vms, appdata, videos, downloads, projects, images, documents, music, onedrive,
     ];
     user_kids.append(&mut small);
+    let mut me = dir(user, user_kids);
+    name_copies(&mut me, &mut 0, &mut HashMap::new());
     // One more user folder and another public folder, small.
     let users = dir(
         "Users",
         vec![
-            dir(user, user_kids),
+            me,
             dir(
                 "Público",
                 files(
