@@ -879,8 +879,8 @@ impl Cleaner {
     }
 
     /// Sends the copies of an approved request to the Recycle Bin. Blocks; progress and cancellation go through
-    /// `progress`. `opts.allow_unfit_permanent` and `opts.allow_local_mail_permanent` have no effect: nothing is ever
-    /// deleted permanently.
+    /// `progress`. `opts.allow_unfit_permanent` and `opts.allow_local_mail_permanent` have no effect: nothing here
+    /// asks for a permanent deletion.
     ///
     /// `basket` must be the live one, as it is now: a group with a kept copy it covers is not touched, whatever it held at
     /// approval.
