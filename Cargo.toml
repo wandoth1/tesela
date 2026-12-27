@@ -6,6 +6,7 @@ members = [
     "crates/scanner",
     "crates/layout",
     "crates/cleaner",
+    "crates/dupes",
     "crates/update",
     "crates/ui",
     "crates/app",
@@ -24,6 +25,9 @@ publish = false
 
 [workspace.dependencies]
 # Versiones verificadas con `cargo search` el 2026-10-15 (coinciden con PLAN.md §3.10).
+# Duplicate finder hashing. `pure`: Rust SSE2/SSE4.1/AVX2 intrinsics only, so no C or assembly goes into the binary (no
+# AVX-512). Its build script still probes the C compiler.
+blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 crossbeam-channel = "0.5.17"
 crossbeam-deque = "0.8.8"
 dunce = "1.0.5"

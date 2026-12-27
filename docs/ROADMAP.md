@@ -152,7 +152,8 @@ goes through the same safe engine (`PLAN.md` §3.7) and its audits.
 | v0.1.6 (beta hotfix) | Revokes hidden local-mail permanent-deletion consent and excludes diagnostic mail files that cannot be permanently deleted from the consent count; no new cleaning categories |
 | v0.1.7 | Security and maintenance release, the first stable one since v0.1.4 (includes v0.1.5 and v0.1.6): `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659) and dependency updates, including egui 0.38. No new features; windows 0.101 is parked until its dependents move |
 | v0.1.8 | New home screen with three entries: **Quick clean**, **Optimize**, **Explore the disk**. Quick clean measures only the catalog locations (no full scan), shows categories with sizes and checkboxes (*Safe* preselected) and reuses the basket, confirmation and engine. Developer caches: *Safe* when documented and regenerable (npm, pip, NuGet HTTP/plugin caches, Electron caches of closed apps); *Info only* with the official command for the rest (uv, pnpm, Cargo, Gradle, Go, Maven, Docker, WSL). Claude Code and Codex history is the user's data: shown with its size and how to prune it, never deleted |
-| v0.1.9 | **Optimize, honest version:** read-only. Memory explained in plain words, the programs using the most (with "Go to window"; Tesela never kills processes), startup apps (`ms-settings:startupapps`), pending restart. No "free RAM" button: emptying working sets or the standby list usually makes the system slower, and the screen says why |
+| v0.1.9 | **Find duplicates** (`PLAN.md` §3.12): a button in *Explore the disk* once the scan has finished. It compares contents in the personal folders of the scanned drive, preselects nothing, always keeps one copy and only uses the Recycle Bin. The deletion part is audited before it ships |
+| v0.1.10 | **Optimize, honest version:** read-only. Memory explained in plain words, the programs using the most (with "Go to window"; Tesela never kills processes), startup apps (`ms-settings:startupapps`), pending restart. No "free RAM" button: emptying working sets or the standby list usually makes the system slower, and the screen says why |
 | v0.2 | Everything in §6 that validation supports, plus the **limited administrator helper**: Windows error reports of the machine, `Minidump`, `MEMORY.DMP`, `LiveKernelReports`, old CBS logs, and `C:\Windows\Temp` only for entries owned by SYSTEM, Administrators or TrustedInstaller that non-administrators cannot modify. Out of scope: `SoftwareDistribution`, Delivery Optimization and `Windows.old` (Tesela opens the Settings page), and `WinSxS`, `C:\Windows\Installer`, `hiberfil.sys` and restore points (never) |
 
 ## 6. After validation (only if the metric comes out well)
@@ -175,7 +176,7 @@ goes through the same safe engine (`PLAN.md` §3.7) and its audits.
   example, `docker builder prune` instead of `docker system prune` if only the build cache is wanted; `uv cache
   clean` or `prune` as appropriate) and project folders with abstention conditions (uncommitted changes,
   links, no lockfile).
-- **Postponed until there is evidence:** duplicates, incremental rescan (USN), published ARM64 and full export.
+- **Postponed until there is evidence:** incremental rescan (USN), published ARM64 and full export.
 
 ## 7. Anti-goals
 
@@ -227,6 +228,12 @@ goes through the same safe engine (`PLAN.md` §3.7) and its audits.
   space" walkthrough is always accessible and never turns into a "health" alarm.
 
 ## 10. Decision log
+
+- **2026-12-27:**
+  - Duplicates move from "postponed" to v0.1.9, ahead of Optimize (now v0.1.10): they recover space, while Optimize only
+    informs. The rest of the postponed list stands.
+  - Identical is not the same as unnecessary: rule 1 (§3) applies, so the screen never preselects a copy nor recommends
+    deleting one. The exclusions and the deletion contract are in `PLAN.md` §3.12.
 
 - **2026-12-13:**
   - v0.1.7 is a security and maintenance release, published as the stable release; it is the first stable one since v0.1.4.
