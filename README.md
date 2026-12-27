@@ -157,10 +157,11 @@ Tesela does not connect to anything by default: no telemetry, no accounts, no ad
 | v0.1.6 | 🧪 Beta hotfix | Revokes hidden local-mail deletion consent and excludes kept diagnostics from that consent prompt |
 | v0.1.7 | ✅ Released | Security and maintenance release, the first stable one since v0.1.4: `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659), egui/eframe 0.38, wgpu 30.0.2 and other dependency updates. No new features |
 | v0.1.8 | Planned | New home screen with three entries: **Quick clean** (temporary files and caches without scanning the whole disk, including developer tool caches), **Optimize** and **Explore the disk** |
-| v0.1.9 | Planned | **Optimize**, honest version: memory explained, the programs using the most, startup apps. No "free RAM" button (it usually makes things slower) |
+| v0.1.9 | Planned | **Find duplicates** inside *Explore the disk*: files with identical contents in your personal folders. Nothing is preselected, one copy always stays and the rest only go to the Recycle Bin |
+| v0.1.10 | Planned | **Optimize**, honest version: memory explained, the programs using the most, startup apps. No "free RAM" button (it usually makes things slower) |
 | v0.2 | Planned | Full assistant (project folders, old downloads, large files), undo, and a limited administrator helper for some Windows areas (only in the all-users install, after an external audit) |
 | v0.3 | Planned | Fast mode reading the MFT (administrator) |
-| v1.0 | Planned | Duplicates, incremental rescan, signed installer, winget, ARM64 |
+| v1.0 | Planned | Incremental rescan, signed installer, winget, ARM64 |
 
 The product plan, its validation phase and its rules are in [docs/ROADMAP.md](docs/ROADMAP.md).
 

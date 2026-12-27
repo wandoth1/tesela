@@ -112,7 +112,7 @@ When cleaning finishes **there is no rescan**: the blocks shrink with an animati
 | `node_modules`, `target`, `.venv`, `__pycache__`, `.gradle`, detected by a neighboring file (`package.json`, `Cargo.toml`, `pyvenv.cfg`…) | 🟢 | **Recycle Bin** by default ("It can be reinstalled with one command. It goes to the Recycle Bin in case you had local changes"). **Permanent destination DEFERRED to v0.2:** phase 0 measured ~2× the 10 s threshold for 100k files, but in a single measurement. In v0.2 it is repeated ≥ 3 times with a realistic tree, and **"rename first"** is tested: renaming the folder to a sibling tombstone name fails if there are open files (it stops safely) and then the renamed folder is deleted | v0.2 |
 | Old downloads (> 6 months), old installers | 🟠 | Recycle Bin | v0.2 |
 | Large files (> 500 MB) | 🟠 (only highlighted) | Recycle Bin | v0.2 |
-| Duplicates (size → partial hash → full hash; one copy always remains) | 🟠 | Recycle Bin | v1.0 |
+| Duplicates (size → partial hash → full hash; one copy always remains; §3.12) | 🟠 Never preselected | Recycle Bin only; if an item cannot fit, leave it in place | v0.1.9 |
 | WinSxS, restore points | 🔺 (DISM / settings advice; the app runs nothing) | — | v1.0 |
 
 **Browser open:** `chrome.exe`, `msedge.exe` and `firefox.exe` are detected. If the browser is open, its row is **not preselected** and is not included in "Clean the safe stuff". The row says "**Close Chrome to free up to 1.9 GB**" and offers [Check again]. The reason is that Chromium opens its cache with `FILE_SHARE_DELETE`: with the browser open the deletion "works", but frees nothing until Chrome releases the files, and it also corrupts the browser's index. Phase 0 measured that this also happens with `std::fs::remove_file` and `DeleteFileW`, not just with POSIX: the name disappears and the space stays held. The Chrome case is an extrapolation from a synthetic handle. That is why a cache in use is not cleaned. The app never closes the browser. Before cleaning, figures are given as "about" or "up to".
@@ -194,7 +194,8 @@ tesela/
 │  ├─ model/    # flat records, TreeBuilder, Tree (CSR), overlay, histograms (no Windows deps)
 │  ├─ scanner/  # parallel walker, priority queue, MFT (trait MftSource)
 │  ├─ layout/   # squarified, "Others" grouping, LOD, hit-test (pure)
-│  ├─ cleaner/  # TOML rules (risk + destination), protection, permanent deletion, Recycle Bin, duplicates
+│  ├─ cleaner/  # TOML rules (risk + destination), protection, permanent deletion, Recycle Bin
+│  ├─ dupes/    # finds files with identical contents (read-only)
 │  ├─ ui/       # egui: views, theme, assistant, i18n
 │  └─ app/      # main, manifest, elevation, persistence
 ├─ tests/fixtures/  ├─ benches/  └─ .github/workflows/
@@ -326,6 +327,31 @@ Principle: **verify and act on the same handle**, never "check by path and delet
 - **Signing:** SignPath Foundation (OSI license, automated build, signing policy published in the README).
 - **Delivery:** **per-user MSI from v0.1**, with **WiX 5.0.2** (`wix` CLI as a `dotnet tool`, version and SHA-512 pinned; hand-written `.wxs`, with no custom actions; from WiX 6 the package requires accepting the OSMF agreement), plus a portable zip and `SHA256SUMS.txt`. `scripts/build-msi.ps1` always starts from `build-release.ps1` (reproducible binaries with `/Brepro`) and validates the MSI with `scripts/msi-validate.ps1` (tables on a closed list). `release.yml` (`v*` tag): jobs `build` → `attest` (provenance) → `verify` → `release` as a **draft**; a `workflow_dispatch` rehearsal (`dry_run`) only from `main`. v0.1 ships **unsigned**; SignPath Foundation (free for open source) when the maintainer requests it (`CODE_SIGNING.md`). winget and published ARM64, in v1.0.
 
+### 3.12 Duplicates (v0.1.9)
+Files with identical contents, found from a finished scan. Identical does not mean unnecessary: nothing is preselected and no copy is recommended for deletion. It is built in three increments: the engine, the deletion contract and the screen.
+
+**Engine (`crates/dupes`, read-only).** Input: the `Tree` (through its overlay), the folders to look in and the minimum size. It runs on the caller's thread plus a small pool, with atomic progress and cancellation between blocks.
+1. **Size.** Files are grouped by `logical`, which the tree already has: the disk is not walked again. Hard links count once (the builder leaves the extra ones at 0). A size with a single file is discarded without opening anything.
+2. **Ends.** The first and last 8 KiB of each candidate are hashed. Files of up to 16 KiB are hashed whole here.
+3. **Contents.** Whatever still matches is hashed whole with BLAKE3. A group is only formed by equal size **and** equal full hash.
+
+- **Opening.** `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL`, read access, all sharing allowed (a program using the file is never blocked). The size, attributes and identity (volume + 128-bit FileId) are read **from the handle** before the first byte.
+- **Skipped, counted by reason and shown:** the file changed since the scan or while it was being read (size or last write), it could not be opened, it is a link, it carries the system attribute, its contents are only in the cloud (`OFFLINE`, `RECALL_ON_OPEN`, `RECALL_ON_DATA_ACCESS`), or the file system gives no identity (FAT, exFAT). Nothing that is only in the cloud is ever downloaded.
+- **Synced files that are already on the disk** are compared; the confirmation repeats the usual warning (deleting it also removes it from the cloud).
+- **Where it looks.** By default, Downloads, Desktop, Documents, Pictures, Videos and Music when they are inside the scanned root; or a folder the user picks. Anything `Protection` denies stays out, and so do `AppData` and **project folders** (a folder with `.git`, `.hg`, `.svn`, `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `pom.xml` or a `*.sln`, and everything below it, plus `node_modules`), because their repeated files are there on purpose. What was left out is said on the screen.
+- **Minimum size:** 1 MiB by default.
+- **A single volume.** Copies on another drive are usually backups, so they are not compared.
+- **Recoverable space** of a group: the sum of `alloc` minus the largest copy (what is freed at least by keeping one). It is an upper limit for the Recycle Bin: the space only comes back when it is emptied.
+
+**Deletion contract (`crates/cleaner`).**
+- It is its own operation with its own confirmation, never mixed with the basket. A group whose kept copy is in the basket, or under something in it, is rejected.
+- **At least one copy is kept**, and the engine enforces it, not the screen. The kept copy is opened with only `FILE_SHARE_READ` (nobody can change, rename or delete it), its identity is checked, its contents are hashed again and the handle stays open until the last copy of its group has been judged. If it cannot be opened that way, the group is not touched.
+- Each copy goes through §3.7 (identity, exclusive check, guard, sink) and, before that, its contents are hashed again through the handle and must match the kept copy.
+- **Recycle Bin only.** Permanent deletion is not available, not even for what does not fit: that is left in place and reported.
+- Hard links to the kept copy are not copies: same identity, rejected.
+
+**Screen.** A button in *Explore the disk*, active when the scan has finished. It shows how much is left to read and can be cancelled. Groups are ordered by recoverable space, with "keep the oldest", "keep the newest" and "keep the shortest path" as helpers the user has to press.
+
 ---
 
 ## 4. Roadmap
@@ -340,7 +366,7 @@ Design reference: an SSD with a volume of ~1 M files. Memory is always measured 
 | **1. MVP v0.1** | ✅ Inc. 1 (model + scanner + `tesela-scan` CLI + CI). ✅ Inc. 2 (layout + read-only interface + `--demo`). ✅ Inc. 3 (safe deletion, §3.7). ✅ Inc. 4 (per-user MSI + draft release). Walker + priority queue + TreeBuilder (with hard link dedup), home, scan screen with verdict, treemap (cached `Mesh`) + list + details, system block, basket by destination, permanent deletion + Recycle Bin, protection, Temp/caches/Recycle Bin/pagefile/hiberfil, summary, summary history, es/en, light/dark. **Deliverable: per-user MSI installer** + portable zip, generated in CI | 1 M files in < 30 s warm; known-paths verdict in < 5 s; private working set ≤ 75 MiB idle with the map drawn and ~85 B per entry in steady state (≈ 155 MiB with 1 M; accepted by the user); p99 of CPU per frame < 8 ms with hover; **0 deletions outside the allowed set** in the tests; the MSI installs, updates and uninstalls without administrator |
 | **2. v0.2** | Development folders (with the destination decision and "rename first", §2.6), old downloads and installers, large files, color by age and risk, filters, Undo + `Ctrl+Z`, visible history, shortcuts, arrow keys in the treemap | Relayout of 20k rectangles < 5 ms |
 | **3. v0.3** | MFT + "Restart as administrator" (with the persisted basket) + differential test | 1 M < 3 s; 10 M < 30 s; totals equal to the walker except for NTFS metadata and denied folders |
-| **4. v1.0** | Duplicates, WinSxS / restore points, elevated helper, incremental USN, Exclude + persistent exclusions, CSV/HTML export, Explorer context menu (HKCU), winget, published ARM64, fuzzing, screen reader audit | Incremental rescan < 2 s; exe ≲ 16 MB (wgpu DX12 already takes ≈ 10.5 MB); signed packages |
+| **4. v1.0** | WinSxS / restore points, elevated helper, incremental USN, Exclude + persistent exclusions, CSV/HTML export, Explorer context menu (HKCU), winget, published ARM64, fuzzing, screen reader audit | Incremental rescan < 2 s; exe ≲ 16 MB (wgpu DX12 already takes ≈ 10.5 MB); signed packages |
 
 ---
 
@@ -534,3 +560,9 @@ Registry cleaner, "optimize" or defragment, uninstalling programs, network or cl
 - **Deliverable:** per-user MSI from v0.1 (user decision).
 
 **Round 2** (closing the cross decisions): development folders to the Recycle Bin by default (the phase 0 measurement may change it), histograms, pagefile/hiberfil as "info only" nodes, `wgpu` by default and basket persisted on elevation. Neither design nor architecture has blocking objections.
+
+**Round 16** (duplicates, brought forward to v0.1.9; design in §3.12):
+- The comparison in three steps (size, both ends, whole contents) and the "keep one" helpers come from DupFinder, a separate tool by the same author. Its disk walk, its deletion and its interface are not reused: the tree already has every size, and §3.7 is stricter.
+- **Its own crate** instead of the `cleaner`: finding duplicates only reads, and the crate that deletes should not grow with code that does not.
+- **Kept copy locked while its group is processed.** Checking it and then letting go would leave a window in which the last good copy could change after the check.
+- **One operation, not the basket:** if both shared a batch, the user could delete the kept copy through its folder.

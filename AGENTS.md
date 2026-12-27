@@ -6,6 +6,7 @@ Tesela is a Windows disk analyzer and cleaner written in Rust. The Cargo workspa
 
 - `crates/model` owns the scanned tree, identifiers, flags, and shared data types. It does not perform filesystem access or draw the interface.
 - `crates/scanner` reads Windows filesystem metadata and builds the tree. It handles traversal, reparse points, cloud placeholders, volume measurements, progress, and cancellation. It is read-only.
+- `crates/dupes` finds files with identical contents among the files of a scanned tree. It is read-only: it opens files to compare them and never deletes, renames or writes.
 - `crates/layout` computes treemap geometry, visible child ordering, hit testing, and cached layouts from model data.
 - `crates/cleaner` classifies cleanup candidates and implements approval, basket, logging, permanent deletion, and Recycle Bin operations. It is the only crate that performs cleanup operations.
 - `crates/ui` contains the egui interface, interaction state, Fluent resources in `i18n/`, and presentation of scanner and cleaner results.
