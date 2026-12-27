@@ -40,7 +40,7 @@ Terminology: the UI always says "files" and "Recycle Bin", as Windows does.
 ### 2.2 Flow
 1. **Home:** one card per drive with a usage ring and the line "Last cleanup: 3 days ago · measured change in free space: 8 GB", which only appears if there is history.
 2. **Scan:** two zones (§2.4).
-3. **Exploration:** Map, List and Recommendations.
+3. **Exploration:** Map, List, Recommendations and Duplicates (§3.12).
 4. **Basket** grouped by destination.
 5. **Confirmation:** "Free up to 11.0 GB and move 3.2 GB to the Recycle Bin".
 6. **Summary:** "Freed now: 11.0 GB", followed by "3.2 GB is in the Recycle Bin · [Empty now] [Open the Recycle Bin]". "Empty now" becomes the primary button if what is in the Recycle Bin exceeds what has already been freed.
@@ -357,7 +357,14 @@ Files with identical contents, found from a finished scan. Identical does not me
 - **What remains open:** the shell moves by path, so between `PreDeleteItem` and the move the copy can be renamed away and another file put at its name (detected afterwards, as in §3.7); a named stream added or a time changed in that window goes to the Bin with the file; writes that bypass file sharing (raw volume access, drivers) are not seen; and once the operation ends nothing protects the kept copy.
 - **Checked with the real shell** (one run on Windows 11, NTFS, 2026-12-27): it moves two copies in one operation while their guards are held, without moving their change time before `PreDeleteItem`, and the kept copy stays intact. CI cannot repeat it: the test needs a real Recycle Bin (`TESELA_REAL_RECYCLE_TESTS`). Where the shell cannot do it, the copy stays where it is. Not checked: synced files on the disk (OneDrive), ReFS and Dev Drive.
 
-**Screen.** A button in *Explore the disk*, active when the scan has finished. It shows how much is left to read and can be cancelled. Groups are ordered by recoverable space, with "keep the oldest", "keep the newest" and "keep the shortest path" as helpers the user has to press.
+**Screen (`crates/ui`, `dups/`).** A fourth view after Recommendations, at full width: no details panel and no selection bar, and its own action bar instead of the basket's.
+- **Setup:** the user's folders that are inside the scan, all ticked, with their size; below, unticked, the folder open in the map when it is another one that can be searched; minimum size of 1, 10 or 100 MB. "Find duplicates here" on a folder (map and list) opens it with only that folder ticked. After "stop and see" it says that only what was analyzed is searched.
+- **Excluded** is worked out once per search as a set of folders: `AppData` and whatever `Protection` denies with everything below. The profile, `Users` and the known folders are only closed to deleting themselves, so they are searched.
+- **Searching** runs on its own thread, with phase, files, bytes and Cancel; the sidebar shows it is working and another view can be used meanwhile. One reading thread on a drive with a seek penalty (asked to Windows without elevation), otherwise the engine's default.
+- **Results:** "up to X" (the most that keeping one copy per group recovers), the number of groups, that space is freed when the Recycle Bin is emptied, a note when clusters may be shared, and one line with what was left out that opens the detail. A virtualised list of groups ordered by that figure, each collapsible; every copy shows its own name, folder and modification date.
+- **Ticking means "send to the Recycle Bin".** Nothing is ticked by itself. The last copy that stays cannot be ticked, nor a copy with other hard links, nor one the basket covers (which does not count as kept), and each says why. "Keep the oldest", "keep the newest" and "keep the shortest path" are helpers the user presses, for one group or for all; ties go to the shortest path, then the path.
+- **Sending** follows the cleaning screens: approval on a thread, its own confirmation (what goes, what does not fit and stays, what was rejected and why), progress with Cancel and the close guard, and a summary that claims no freed space. Approval and execution get the live basket. What is sent, and what a basket cleaning removes, leaves the results along with the groups left with one copy.
+- **Demo:** files of the synthetic tree with the same size and extension stand for identical ones, and the simulated backend gives an approval with a preview and no plan, so nothing is read from the disk and nothing can be executed for real.
 
 ---
 
@@ -576,4 +583,5 @@ Registry cleaner, "optimize" or defragment, uninstalling programs, network or cl
 - **Project markers above a chosen folder are ignored:** a `.git` in the profile folder (dotfiles) must not rule out Documents or Downloads, and whoever picks a folder inside a project chose it.
 - **A copy with other hard links recovers 0 bytes**, so that the figure stays what keeping one copy frees at least.
 - **An independent audit of the engine** found no false "identical" and led to: the figure as an upper bound on block-cloning volumes, the checks after a read repeated on links and deletion, cloud items looked up before they are opened, rejected and partial folders in the report, and three more points in the deletion contract (final path, links, named streams).
+- **Screen, as built:** a view and not a button in *Explore the disk*, because the results need the width and are a place to return to. An approval is a preview plus an opaque plan that only `approve_duplicates` can fill, which lets the simulated backend draw the confirmation without being able to build a real plan.
 - **Deletion, as built:** the guard handle of a duplicate copy refuses writers (the basket's does not), so the contents cannot change between the hash and the move; the change time covers what sharing does not (attributes, times, names, streams). The basket goes through the same code with no contents rule and behaves as before.
