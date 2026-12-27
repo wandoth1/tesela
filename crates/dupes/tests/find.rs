@@ -212,8 +212,28 @@ fn hard_links_count_once() {
         assert_eq!(groups(&tree, &report), [["a", "c"]], "dedup {dedup}");
         assert_eq!(report.groups[0].files[0].links, 2);
         assert_eq!(report.groups[0].files[1].links, 1);
+        // Removing `c` while keeping `a` frees something, the other way round nothing: the sure figure is 0.
+        assert_eq!(report.groups[0].recoverable(), 0);
         assert_eq!(report.skipped.total(), 0);
     }
+}
+
+#[test]
+fn hard_linked_copies_do_not_raise_a_group_in_the_order() {
+    let dir = TempDir::new();
+    let big = noise(1, 200_000);
+    dir.write("big-a", &big);
+    dir.write("big-b", &big);
+    fs::hard_link(dir.path("big-a"), dir.path("big-z")).unwrap();
+    let small = noise(2, 20_000);
+    dir.write("small-a", &small);
+    dir.write("small-b", &small);
+    let tree = tree(&dir);
+    let report = run(&tree, &all());
+    let sizes: Vec<u64> = report.groups.iter().map(|g| g.size).collect();
+    assert_eq!(sizes, [20_000, 200_000]);
+    assert!(report.groups[0].recoverable() >= 20_000);
+    assert_eq!(report.groups[1].recoverable(), 0);
 }
 
 #[test]
@@ -330,49 +350,144 @@ fn project_folders_are_left_out() {
     expected.push(node(&tree, "plain/Node_Modules"));
     expected.sort_unstable();
     assert_eq!(report.project_folders, expected);
-    assert!(report.roots_in_project.is_empty());
+    assert!(report.roots_that_are_projects.is_empty() && report.roots_denied.is_empty());
 
-    // A chosen folder that is a project, or is inside one, is left out and reported.
-    let chosen = [
-        node(&tree, "p1"),
+    // A chosen folder that is a project is left out and reported.
+    let chosen = [node(&tree, "p1"), node(&tree, "plain/Node_Modules")];
+    let mut options = all();
+    options.roots = chosen.to_vec();
+    let report = run(&tree, &options);
+    assert!(report.groups.is_empty() && report.project_folders.is_empty());
+    let mut roots = chosen.to_vec();
+    roots.sort_unstable();
+    assert_eq!(report.roots_that_are_projects, roots);
+
+    // What is chosen INSIDE a project is compared: folders and files.
+    options.roots = vec![
         node(&tree, "a/b/p4/src/deep"),
         node(&tree, "plain/Node_Modules/pkg"),
         node(&tree, "p9/copy"),
     ];
-    let mut options = all();
-    options.roots = chosen.to_vec();
     let report = run(&tree, &options);
-    assert!(report.groups.is_empty());
-    let mut roots = chosen.to_vec();
-    roots.sort_unstable();
-    assert_eq!(report.roots_in_project, roots);
-    let mut folders = vec![
-        node(&tree, "p1"),
-        node(&tree, "a/b/p4"),
-        node(&tree, "plain/Node_Modules"),
-        node(&tree, "p9"),
-    ];
-    folders.sort_unstable();
-    assert_eq!(report.project_folders, folders);
+    assert_eq!(
+        groups(&tree, &report),
+        [[
+            "a/b/p4/src/deep/copy",
+            "p9/copy",
+            "plain/Node_Modules/pkg/copy"
+        ]]
+    );
+    assert!(report.roots_that_are_projects.is_empty());
 }
 
 #[test]
-fn a_scan_that_starts_inside_node_modules_is_left_out() {
+fn a_marker_above_a_chosen_folder_is_ignored() {
+    let dir = TempDir::new();
+    let data = noise(1, 20_000);
+    // A home folder kept in git.
+    dir.write(".git/HEAD", b"m");
+    dir.write("Documents/a", &data);
+    dir.write("Documents/b", &data);
+    dir.write("Downloads/c", &data);
+    let tree = tree(&dir);
+    let mut options = all();
+    options.roots = vec![node(&tree, "Documents"), node(&tree, "Downloads")];
+    let report = run(&tree, &options);
+    assert_eq!(
+        groups(&tree, &report),
+        [["Documents/a", "Documents/b", "Downloads/c"]]
+    );
+    assert!(report.roots_that_are_projects.is_empty() && report.project_folders.is_empty());
+
+    // Choosing the folder that holds the marker is another matter.
+    let report = run(&tree, &all());
+    assert!(report.groups.is_empty());
+    assert_eq!(report.roots_that_are_projects, [0]);
+}
+
+#[test]
+fn overlapping_roots_and_projects_do_not_depend_on_the_order() {
+    let dir = TempDir::new();
+    let data = noise(1, 20_000);
+    dir.write("top/a", &data);
+    dir.write("top/b", &data);
+    dir.write("top/proj/Cargo.toml", b"m");
+    dir.write("top/proj/c", &data);
+    dir.write("top/proj/inner/d", &data);
+    dir.write("top/proj/inner/e", &data);
+    let tree = tree(&dir);
+    let (top, proj, inner) = (
+        node(&tree, "top"),
+        node(&tree, "top/proj"),
+        node(&tree, "top/proj/inner"),
+    );
+    let check = |orders: &[&[NodeId]], files: &[&str], found: &[NodeId], chosen: &[NodeId]| {
+        for roots in orders {
+            let mut options = all();
+            options.roots = roots.to_vec();
+            let report = run(&tree, &options);
+            assert_eq!(groups(&tree, &report), [files], "{roots:?}");
+            assert_eq!(report.project_folders, found, "{roots:?}");
+            assert_eq!(report.roots_that_are_projects, chosen, "{roots:?}");
+        }
+    };
+    // The project is chosen along with the folder that contains it: it stays out.
+    check(
+        &[&[top, proj], &[proj, top]],
+        &["top/a", "top/b"],
+        &[proj],
+        &[proj],
+    );
+    // A folder chosen inside a project that is below another root is compared.
+    check(
+        &[&[top, inner], &[inner, top]],
+        &["top/a", "top/b", "top/proj/inner/d", "top/proj/inner/e"],
+        &[proj],
+        &[],
+    );
+    check(
+        &[&[proj, inner], &[inner, proj]],
+        &["top/proj/inner/d", "top/proj/inner/e"],
+        &[],
+        &[proj],
+    );
+    check(
+        &[
+            &[top, proj, inner],
+            &[top, inner, proj],
+            &[proj, top, inner],
+            &[proj, inner, top],
+            &[inner, top, proj],
+            &[inner, proj, top],
+        ],
+        &["top/a", "top/b", "top/proj/inner/d", "top/proj/inner/e"],
+        &[proj],
+        &[proj],
+    );
+}
+
+#[test]
+fn only_the_last_component_of_the_scan_root_is_its_name() {
     let dir = TempDir::new();
     let data = noise(1, 20_000);
     dir.write("node_modules/pkg/a", &data);
     dir.write("node_modules/pkg/b", &data);
-    let o = ScanOptions {
-        priority_paths: Some(vec![]),
-        ..ScanOptions::new(dir.path("node_modules/pkg"))
+    let scan_at = |rel: &str| {
+        let o = ScanOptions {
+            priority_paths: Some(vec![]),
+            ..ScanOptions::new(dir.path(rel))
+        };
+        scan(o).unwrap().tree
     };
-    let tree = scan(o).unwrap().tree;
+    let tree = scan_at("node_modules");
     let report = run(&tree, &all());
     assert!(report.groups.is_empty());
-    assert_eq!(
-        (report.project_folders, report.roots_in_project),
-        (vec![0], vec![0])
-    );
+    assert_eq!(report.roots_that_are_projects, [0]);
+
+    let tree = scan_at("node_modules/pkg");
+    let report = run(&tree, &all());
+    assert_eq!(groups(&tree, &report), [["a", "b"]]);
+    assert!(report.roots_that_are_projects.is_empty());
 }
 
 #[test]
@@ -388,16 +503,16 @@ fn denied_nodes_stay_out() {
     options.excluded = Some(Arc::new(move |id| denied.contains(&id)));
     let report = run(&tree, &options);
     assert_eq!(groups(&tree, &report), [["a", "b"]]);
-    // A root inside a denied folder is denied too.
-    options.roots = vec![
-        node(&tree, "denied/sub"),
-        node(&tree, "a"),
-        node(&tree, "b"),
-    ];
-    assert_eq!(groups(&tree, &run(&tree, &options)), [["a", "b"]]);
-    options.roots = vec![node(&tree, "denied/sub")];
+    assert!(report.roots_denied.is_empty(), "nothing denied was chosen");
+    // A denied root, and one inside a denied folder, are rejected and reported.
+    let rejected = [node(&tree, "denied/sub"), node(&tree, "e")];
+    options.roots = vec![rejected[0], rejected[1], node(&tree, "a"), node(&tree, "b")];
     let report = run(&tree, &options);
-    assert!(report.groups.is_empty() && report.roots_in_project.is_empty());
+    assert_eq!(groups(&tree, &report), [["a", "b"]]);
+    let mut expected = rejected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(report.roots_denied, expected);
+    assert!(report.roots_that_are_projects.is_empty());
 }
 
 #[test]

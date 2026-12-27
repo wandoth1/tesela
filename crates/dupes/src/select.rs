@@ -12,7 +12,8 @@ pub(crate) struct Selection {
     /// Links (reparse points that are not cloud files) that are large enough to have been candidates.
     pub links: u64,
     pub project_folders: Vec<NodeId>,
-    pub roots_in_project: Vec<NodeId>,
+    pub roots_that_are_projects: Vec<NodeId>,
+    pub roots_denied: Vec<NodeId>,
 }
 
 /// A file or folder whose presence makes its folder a project.
@@ -34,19 +35,17 @@ fn is_marker(name: &[u8]) -> bool {
 /// Is `id` a folder that is left out, with everything below it: `node_modules`, or one holding a marker?
 ///
 /// The marker is looked up in the base tree, even if the overlay has removed it: leaving out too much is the safe side.
-/// The name of the tree's root is the whole scanned path, so each of its components counts.
+/// The name of the tree's root is the whole scanned path: only its last component is the folder's name.
 fn is_project(tree: &Tree, id: NodeId) -> bool {
     if !tree.node(id).is_dir() {
         return false;
     }
-    let name = tree.name_bytes(id);
-    let named = |n: &[u8]| n.eq_ignore_ascii_case(b"node_modules");
-    let is_node_modules = if id == tree.root() {
-        name.split(|&b| b == b'\\').any(named)
-    } else {
-        named(name)
-    };
-    is_node_modules
+    let mut name = tree.name_bytes(id);
+    if id == tree.root() {
+        let last = name.rsplit(|&b| b == b'\\').find(|c| !c.is_empty());
+        name = last.unwrap_or(name);
+    }
+    name.eq_ignore_ascii_case(b"node_modules")
         || tree
             .children(id)
             .any(|c| tree.node(c).flags & flags::SYSTEM_INFO == 0 && is_marker(tree.name_bytes(c)))
@@ -68,21 +67,18 @@ pub(crate) fn select(view: View<'_>, options: &Options, cancel: &AtomicBool) -> 
         if root as usize >= tree.len() || !view.is_visible(root) {
             continue;
         }
-        // The folders above a chosen root count too: it may be inside a denied folder or inside a project.
-        let mut project = None;
+        // Denial reaches down from above a chosen root. Being inside a project does not: choosing the folder is
+        // explicit, and a home folder kept in git must not rule out everything in it.
         let mut cur = Some(root);
         while let Some(id) = cur {
             if excluded(id) {
+                out.roots_denied.push(root);
                 continue 'roots;
-            }
-            if is_project(tree, id) {
-                project = Some(id);
             }
             cur = tree.parent(id);
         }
-        if let Some(outermost) = project {
-            out.project_folders.push(outermost);
-            out.roots_in_project.push(root);
+        if is_project(tree, root) {
+            out.roots_that_are_projects.push(root);
             continue;
         }
 

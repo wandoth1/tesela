@@ -16,10 +16,25 @@
 //! replaced by a link after the scan is (two paths to one file are still counted once). A rewrite that keeps both size
 //! and last write time goes unnoticed. Whatever acts on a group must open, identify and compare its files again.
 //!
+//! Nothing is written, but reading may update a file's last access time on volumes where Windows keeps it. Preventing
+//! that would need write-attribute access, which is deliberately not requested.
+//!
+//! # Project folders
+//! Their repeated files are there on purpose, so they are left out: a folder named `node_modules`, or one holding `.git`,
+//! `.hg`, `.svn`, `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `pom.xml` or a `*.sln`, with everything below
+//! it. Only the chosen roots and what is below them are checked, never what is above a root: a home folder kept in git
+//! does not rule out the folders in it. A chosen root that is itself a project is left out. A chosen root inside a
+//! project is compared, also when another root contains that project: the explicit choice wins for its subtree.
+//!
+//! # Hard links
+//! Several names of one file count once. The tree keeps the size on only one of them (the first by path): if that one is
+//! outside the roots or left out, the file is not considered at all, even if another of its names is inside. This miss is
+//! accepted.
+//!
 //! # What the caller must exclude
 //! This crate reads no environment variable, profile or known folder. The caller passes the folders to look in as
 //! [`Options::roots`] and MUST reject, through [`Options::excluded`], everything that is off limits: whatever
-//! `tesela_cleaner::Protection` denies, and `AppData`. Project folders are excluded here.
+//! `tesela_cleaner::Protection` denies, and `AppData`.
 //!
 //! Identical does not mean unnecessary: no copy is preferred or preselected.
 
@@ -59,7 +74,8 @@ pub type Excluded = Arc<dyn Fn(NodeId) -> bool + Send + Sync>;
 #[derive(Clone)]
 pub struct Options {
     /// Folders to look in (ids of the tree). They may overlap: no file is considered twice. Ids that are not in the
-    /// tree, or were removed by the overlay, are ignored.
+    /// tree, or were removed by the overlay, are ignored. A root that is a project folder is left out; what is above a
+    /// root is not checked for project markers.
     pub roots: Vec<NodeId>,
     /// Smallest logical size to consider, in bytes. Empty files are never considered.
     pub min_size: u64,
@@ -163,7 +179,8 @@ pub struct FileEntry {
     /// Full path, exactly as the file system stores the names.
     pub path: PathBuf,
     pub identity: FileIdentity,
-    /// Number of hard links. With more than one, removing this name frees no space.
+    /// Number of hard links. With more than one, removing this name frees no space, and the file adds nothing to
+    /// [`Group::recoverable`].
     pub links: u32,
     /// Last write time.
     pub modified: SystemTime,
@@ -185,14 +202,16 @@ pub struct Group {
 }
 
 impl Group {
-    /// Space on disk taken by every copy except the largest one. A copy with other hard links
-    /// ([`FileEntry::links`]) frees nothing when removed, so this can be more than what would really be freed.
+    /// Space on disk that is freed at least by keeping one copy. A copy with other hard links ([`FileEntry::links`])
+    /// counts as 0, because removing its name frees nothing; of the resulting sizes, all but the largest are added up.
     pub fn recoverable(&self) -> u64 {
-        let total = self
-            .files
-            .iter()
-            .fold(0u64, |sum, f| sum.saturating_add(f.alloc));
-        total.saturating_sub(self.files.iter().map(|f| f.alloc).max().unwrap_or(0))
+        let freed = || {
+            self.files
+                .iter()
+                .map(|f| if f.links > 1 { 0 } else { f.alloc })
+        };
+        let total = freed().fold(0u64, u64::saturating_add);
+        total.saturating_sub(freed().max().unwrap_or(0))
     }
 }
 
@@ -253,15 +272,18 @@ impl Skipped {
 }
 
 /// Result of [`find`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     /// Ordered by recoverable space (largest first), then by size, then by the first path. EMPTY if `cancelled`.
     pub groups: Vec<Group>,
     pub skipped: Skipped,
-    /// Project folders that were left out: the outermost one of each excluded branch, sorted by id.
+    /// Project folders found below the roots and left out (except any root chosen inside them): the first one met on
+    /// each branch, sorted by id.
     pub project_folders: Vec<NodeId>,
-    /// Requested roots that were left out entirely because they are a project folder or are inside one.
-    pub roots_in_project: Vec<NodeId>,
+    /// Requested roots that were left out because they are themselves project folders, sorted by id.
+    pub roots_that_are_projects: Vec<NodeId>,
+    /// Requested roots that were left out because [`Options::excluded`] rejects them or a folder above them, sorted by id.
+    pub roots_denied: Vec<NodeId>,
     /// The search was cancelled: there are no groups, and the other fields only cover what was seen.
     pub cancelled: bool,
 }
@@ -340,6 +362,33 @@ mod tests {
         assert_eq!(group(&[0, 0, 0]).recoverable(), 0);
         assert_eq!(group(&[]).recoverable(), 0);
         assert_eq!(group(&[u64::MAX, u64::MAX]).recoverable(), 0);
+    }
+
+    #[test]
+    fn a_copy_with_other_hard_links_recovers_nothing() {
+        let group = |files: &[(u64, u32)]| Group {
+            size: 1,
+            hash: [0; 32],
+            files: files
+                .iter()
+                .map(|&(alloc, links)| FileEntry {
+                    links,
+                    ..entry(alloc)
+                })
+                .collect(),
+        };
+        // Keeping the plain copy and removing the linked one frees nothing.
+        assert_eq!(group(&[(4096, 2), (4096, 1)]).recoverable(), 0);
+        assert_eq!(group(&[(4096, 2), (4096, 3)]).recoverable(), 0);
+        assert_eq!(
+            group(&[(4096, 2), (4096, 1), (4096, 1)]).recoverable(),
+            4096
+        );
+        // The largest is chosen after the linked copies count as 0.
+        assert_eq!(
+            group(&[(65_536, 2), (4096, 1), (8192, 1)]).recoverable(),
+            4096
+        );
     }
 
     #[test]

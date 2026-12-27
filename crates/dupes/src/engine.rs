@@ -193,7 +193,8 @@ pub(crate) fn run(
     skipped.add(SkipReason::Link, selection.links);
     let mut report = Report {
         project_folders: selection.project_folders,
-        roots_in_project: selection.roots_in_project,
+        roots_that_are_projects: selection.roots_that_are_projects,
+        roots_denied: selection.roots_denied,
         ..Report::default()
     };
     let groups = if cancel.load(Ordering::Relaxed) {
