@@ -202,6 +202,7 @@ fn dup_source(backend: &Arc<dyn Backend>, animate: bool) -> Arc<dyn DupSource> {
         let delay = if animate { 2000 } else { 0 };
         Arc::new(DemoSource {
             delay: Duration::from_millis(delay),
+            own: None,
         })
     } else {
         Arc::new(SystemSource)
@@ -372,13 +373,10 @@ impl Explore {
             .search_now(view, &protection, backend, &self.flow.basket, current);
         if what == DupStart::Results {
             // One group already chosen, to show how it looks.
-            if let Some(set) = self
-                .dups
-                .outcome
-                .as_mut()
-                .and_then(|o| o.results.sets.first_mut())
+            if let Some(o) = &mut self.dups.outcome
+                && !o.results.sets().is_empty()
             {
-                set.keep(Keep::ShortestPath);
+                o.results.set_mut(0).keep(Keep::ShortestPath);
             }
             return;
         }
@@ -873,10 +871,10 @@ impl Explore {
         }
         Some(if self.dups.is_searching() {
             Some("dup-menu-busy")
-        } else if !Dups::searchable(self.view(), &self.protection, id) {
-            Some("dup-menu-off-limits")
         } else {
-            None
+            self.dups
+                .denial(&self.tree, &self.protection, id)
+                .map(|why| why.key())
         })
     }
 

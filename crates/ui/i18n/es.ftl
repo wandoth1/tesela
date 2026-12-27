@@ -636,14 +636,18 @@ view-duplicates = Duplicados
 dup-chip-searching = Buscando…
 dup-menu-here = Buscar duplicados aquí
 dup-menu-busy = Ya hay una búsqueda en marcha
-dup-menu-off-limits = No se busca en Windows, programas ni AppData
+dup-denied-own = Tesela se está ejecutando desde esta carpeta
+dup-denied-own-inside = Está dentro de la carpeta desde la que se ejecuta Tesela
+dup-denied-appdata = No se busca en AppData
+dup-denied-programs = Es una carpeta de Windows o de programas
+dup-denied-protected = Es una carpeta protegida
 dup-folder-desktop = Escritorio
 dup-folder-documents = Documentos
 dup-folder-pictures = Imágenes
 dup-folder-videos = Vídeos
 dup-folder-music = Música
 dup-setup-title = Buscar archivos repetidos
-dup-setup-text = Compara el contenido de los archivos, no su nombre. No mira en Windows, en los programas ni en AppData, y no marca nada por su cuenta.
+dup-setup-text = Compara el contenido de los archivos, no su nombre. No mira en AppData ni en las carpetas conocidas de Windows y de programas, aunque puede haber archivos de programas en otros sitios. No marca nada por su cuenta.
 dup-partial-scan = El análisis no terminó: solo se busca en lo que se llegó a analizar.
 dup-where = Dónde buscar
 dup-no-folders = Ninguna de tus carpetas está dentro de lo analizado.
@@ -675,7 +679,8 @@ dup-subtitle =
 dup-new-search = Nueva búsqueda
 dup-may-share = En esta unidad las copias pueden compartir espacio: es posible que se recupere menos.
 dup-all-groups = En todos los grupos:
-dup-by-date = Antigua y reciente se deciden por la fecha de modificación.
+dup-by-date = Antigua y reciente se deciden por la fecha de modificación; con la misma fecha se conserva la de ruta más corta.
+dup-no-date = sin fecha
 dup-keep-oldest = Conservar la más antigua
 dup-keep-newest = Conservar la más reciente
 dup-keep-shortest = Conservar la de ruta más corta
@@ -688,6 +693,7 @@ dup-group-detail =
     }
 dup-group-upto = hasta { $size }
 dup-group-links = Enlaces físicos: no libera espacio
+dup-group-none = Ahora no liberaría espacio
 dup-stays = Se conserva
 dup-stays-why = Es la copia que queda de este grupo. Desmarca otra para poder marcar esta.
 dup-basket-why = La cesta ya la incluye, así que no cuenta como la copia que se conserva.
@@ -751,7 +757,7 @@ dup-skip-identity =
        *[other] { $count } archivos no se pueden identificar con seguridad.
     }
 dup-left-projects = Carpetas de proyecto, que no se comparan:
-dup-root-denied = No se busca en Windows, programas ni AppData:
+dup-root-denied = Carpetas en las que no se busca (AppData, Windows, programas o protegidas):
 dup-root-link = La carpeta elegida es un enlace y no se sigue:
 dup-root-project = La carpeta elegida pertenece a un proyecto:
 dup-root-unreadable = La carpeta elegida no se pudo leer:
@@ -762,6 +768,7 @@ dup-left-unlisted =
        *[other] { $count } carpetas no se pudieron listar: puede faltar alguna copia.
     }
 dup-confirm-title = Revisar antes de enviar
+dup-confirm-title-dry = Revisar antes de simular
 dup-confirm-subtitle =
     { $n ->
         [one] { $count } copia
@@ -771,6 +778,8 @@ dup-confirm-subtitle =
        *[other] { $total } grupos
     } · { $size }
 dup-confirm-kept = De cada grupo se queda al menos una copia, y se vuelve a comparar con ella justo antes de enviar las demás.
+dup-confirm-kept-dry = De cada grupo se quedaría al menos una copia. La simulación vuelve a comparar las demás con ella y no envía nada.
+dup-confirm-group-dry = Iría a la Papelera · no se envía nada
 dup-confirm-cloud =
     { $n ->
         [one] { $count } copia está sincronizada con OneDrive: borrarla también la quita de la nube.
@@ -785,9 +794,21 @@ dup-go = Enviar a la Papelera
 dup-go-dry = Simular el envío
 dup-run-title = Enviando a la Papelera…
 dup-run-phase = Comparando de nuevo y enviando…
+dup-run-phase-dry = Comparando de nuevo…
 dup-run-read = Leído de nuevo: { $done } de { $total }
 dup-run-copies = Copias: { $done } de { $total }
+dup-close-blocked = Espera a que termine o cancela: cerrar ahora dejaría el envío a medias.
+dup-close-blocked-dry = Espera a que termine o cancela la simulación antes de cerrar.
+dup-reconfirm = Algo cambió desde que lo confirmaste (lo que cabe en la Papelera). Revísalo de nuevo antes de enviar.
+dup-no-log = No se pudo crear el registro, así que no se ha enviado nada. Comprueba que se puede escribir en la carpeta de datos de Tesela (en tu carpeta de datos locales) y vuelve a intentarlo. La simulación sigue funcionando sin registro.
+dup-elevated = Tesela se está ejecutando como administrador; por seguridad solo envía a la Papelera sin elevar. Ciérrala y ábrela normalmente.
+dup-approve-failed = La comprobación se interrumpió por un error. No se ha enviado nada: vuelve a intentarlo.
+dup-dry-failed = La simulación se interrumpió por un error. No se ha enviado nada.
+dup-send-failed = El envío se interrumpió por un error. Puede que algunas copias ya estén en la Papelera: míralo allí. Los resultados se han descartado; haz una búsqueda nueva.
 dup-sum-head = Enviado a la Papelera
+dup-sum-none = No se ha enviado nada a la Papelera
+dup-sum-unconfirmed = No se ha podido confirmar ningún envío
+dup-sum-dry-none = Simulación: no se habría enviado nada
 dup-sum-dry = Simulación: esto es lo que se habría enviado
 dup-sum-copies =
     { $n ->
@@ -796,6 +817,15 @@ dup-sum-copies =
     }
 dup-sum-freed = El espacio se libera al vaciar la Papelera.
 dup-sum-cancelled = Cancelaste el envío: lo que ya llegó a la Papelera se queda allí.
+dup-sum-cancelled-none = Cancelaste el envío.
+dup-sum-cancelled-dry = Cancelaste la simulación.
+dup-sum-log-failed = No se pudo escribir el registro, así que se detuvo en el siguiente punto seguro y no se tocó nada más. Puede que no conste entero lo que ya se había hecho.
+dup-sum-log-truncated = El registro llegó a su tamaño máximo y dejó de anotar: lo que vino después no consta en él.
+dup-sum-unexpected =
+    { $n ->
+        [one] { $count } copia se eliminó definitivamente, o su contenido cambió o perdió una parte, mientras Windows la procesaba, en vez de ir a la Papelera (por ejemplo porque no cabía). Revisa el registro de Tesela y la Papelera.
+       *[other] { $count } copias se eliminaron definitivamente, o su contenido cambió o perdió una parte, mientras Windows las procesaba, en vez de ir a la Papelera (por ejemplo porque no cabían). Revisa el registro de Tesela y la Papelera.
+    }
 dup-sum-not-sent = No se enviaron
 dup-sum-reason = { $count }: { $detail }
 dup-sum-back = Volver a los duplicados

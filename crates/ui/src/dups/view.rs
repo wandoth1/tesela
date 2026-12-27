@@ -4,8 +4,9 @@
 use crate::app::Env;
 use crate::args;
 use crate::clean::{note_line, unfit_reason_key};
-use crate::dups::flow::{Confirm, LeftOut, MIN_SIZES, Page, Running, Stage};
+use crate::dups::flow::{Confirm, LeftOut, MIN_SIZES, Opener, Page, Running, Stage};
 use crate::dups::select::{Blocked, FileCopy, Keep, Results, Set};
+use crate::dups::source::Denial;
 use crate::explore::Explore;
 use crate::icons::Icon;
 use crate::theme::{self, Palette};
@@ -24,8 +25,10 @@ use tesela_model::{NodeId, View};
 
 /// Height of every row of the results.
 pub(crate) const ROW_H: f32 = 48.0;
-/// Height of a row of the lists in the confirmation.
+/// Height of a row of the lists in the confirmation and in the detail of what was left out.
 const LINE_H: f32 = 28.0;
+/// Height of a row of the copies that cannot be sent: the path and, under it, why.
+const REJECTED_H: f32 = 46.0;
 /// Largest copies listed in the confirmation before "see the full list".
 const LARGEST: usize = 6;
 /// Width of the setup form.
@@ -133,7 +136,8 @@ fn muted(ui: &mut Ui, pal: &Palette, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).color(pal.text_muted)).wrap());
 }
 
-/// A check row of the setup form. Returns true when pressed.
+/// A check row of the setup form; a row that is not `enabled` says why in its detail. Returns true when pressed.
+#[allow(clippy::too_many_arguments)]
 fn check_row(
     ui: &mut Ui,
     env: &mut Env,
@@ -141,28 +145,40 @@ fn check_row(
     detail: Option<&str>,
     size: &str,
     on: bool,
+    enabled: bool,
     hover: &str,
 ) -> bool {
     let pal = env.pal;
     let h = if detail.is_some() { 44.0 } else { 32.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), sense);
     let label = match detail {
         Some(d) => format!("{name}, {d}, {size}"),
         None => format!("{name}, {size}"),
     };
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label.clone()));
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, label.clone())
+    });
     if ui.is_rect_visible(rect) {
-        if resp.hovered() {
+        if enabled && resp.hovered() {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(6), pal.surface_alt);
         }
         let cy = rect.center().y;
-        crate::multisel::paint_checkbox(
-            ui.painter(),
-            env,
-            Rect::from_center_size(pos2(rect.left() + 16.0, cy), vec2(16.0, 16.0)),
-            on,
-        );
+        let check = Rect::from_center_size(pos2(rect.left() + 16.0, cy), vec2(16.0, 16.0));
+        if enabled {
+            crate::multisel::paint_checkbox(ui.painter(), env, check, on);
+        } else {
+            ui.painter().rect_filled(
+                check.shrink(0.75),
+                CornerRadius::same(4),
+                theme::mix(pal.track, pal.bg, 0.3),
+            );
+        }
         let x = rect.left() + 36.0;
         let size_w = 90.0;
         let w = rect.right() - x - size_w;
@@ -173,7 +189,7 @@ fn check_row(
             Align2::LEFT_CENTER,
             name,
             FontId::proportional(14.0),
-            pal.text,
+            if enabled { pal.text } else { pal.text_muted },
             w,
         );
         if let Some(d) = detail {
@@ -198,7 +214,7 @@ fn check_row(
             widgets::focus_ring(ui.painter(), &pal, rect, 6);
         }
     }
-    let clicked = resp.clicked();
+    let clicked = enabled && resp.clicked();
     resp.on_hover_text(hover);
     clicked
 }
@@ -259,19 +275,78 @@ fn chevron(painter: &egui::Painter, center: egui::Pos2, open: bool, color: Color
     painter.line_segment([center + points[1], center + points[2]], stroke);
 }
 
-fn flat_rows(results: &Results) -> Vec<(usize, Option<usize>)> {
-    let mut rows = Vec::new();
-    for (s, set) in results.sets.iter().enumerate() {
-        rows.push((s, None));
-        if set.open {
-            rows.extend((0..set.copies.len()).map(|c| (s, Some(c))));
+/// Scrolls the area being drawn with the keyboard: arrows, Page Up and Down, Home and End.
+fn keyboard_scroll(ui: &mut Ui) {
+    let page = ui.clip_rect().height() * 0.9;
+    let far = 1e9;
+    let by = ui.input_mut(|i| {
+        let mut take = |key| i.consume_key(Modifiers::NONE, key);
+        if take(Key::ArrowDown) {
+            -LINE_H
+        } else if take(Key::ArrowUp) {
+            LINE_H
+        } else if take(Key::PageDown) {
+            -page
+        } else if take(Key::PageUp) {
+            page
+        } else if take(Key::Home) {
+            far
+        } else if take(Key::End) {
+            -far
+        } else {
+            0.0
         }
+    });
+    if by != 0.0 {
+        ui.scroll_with_delta_animation(vec2(0.0, by), egui::style::ScrollAnimation::none());
     }
-    rows
+}
+
+/// Keeps the up and down arrows from moving the focus: they scroll.
+fn hold_vertical_arrows(ui: &Ui) {
+    ui.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+}
+
+/// `n` rows of height `h`, drawing only the ones in sight.
+fn rows_in_sight(ui: &mut Ui, n: usize, h: f32, mut row: impl FnMut(&mut Ui, usize)) {
+    let width = ui.available_width();
+    let (all, _) = ui.allocate_exact_size(vec2(width, n as f32 * h), Sense::hover());
+    let clip = ui.clip_rect();
+    let first = ((clip.top() - all.top()) / h).floor().max(0.0) as usize;
+    let last = (((clip.bottom() - all.top()) / h).ceil().max(0.0) as usize).min(n);
+    for i in first.min(last)..last {
+        let rect = Rect::from_min_size(pos2(all.left(), all.top() + i as f32 * h), vec2(width, h));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(i).max_rect(rect));
+        child.spacing_mut().item_spacing.y = 0.0;
+        row(&mut child, i);
+    }
+}
+
+/// Gives the focus back to `resp` if a window it opened has just closed.
+fn take_focus_back(
+    ctx: &egui::Context,
+    pending: Option<(Opener, u8)>,
+    opener: Opener,
+    resp: &egui::Response,
+) {
+    if pending.is_some_and(|(to, _)| to == opener) && resp.enabled() {
+        resp.request_focus();
+        ctx.request_repaint();
+    }
 }
 
 fn row_key(results: &Results, row: (usize, Option<usize>)) -> RowKey {
-    let set = &results.sets[row.0];
+    let set = &results.sets()[row.0];
     (set.id, row.1.map(|c| set.copies[c].node))
 }
 
@@ -329,22 +404,29 @@ impl Explore {
                 ui.add_space(4.0);
                 title(ui, &pal, &env.tr.t("dup-setup-title"), 28.0);
                 muted(ui, &pal, &env.tr.t("dup-setup-text"));
+                if self.dups.send_failed {
+                    ui.add_space(4.0);
+                    note_line(ui, &pal, &env.tr.t("dup-send-failed"), true);
+                }
                 if self.info.cancelled {
                     ui.add_space(4.0);
                     note_line(ui, &pal, &env.tr.t("dup-partial-scan"), true);
                 }
-                ui.add_space(14.0);
+                ui.add_space(8.0);
                 widgets::section_label(ui, &pal, &env.tr.t("dup-where"));
                 ui.spacing_mut().item_spacing.y = 2.0;
                 if folders.is_empty() {
                     muted(ui, &pal, &env.tr.t("dup-no-folders"));
                 }
-                for (folder, id) in &folders {
-                    let on = !self.dups.unticked.contains(id);
+                for (folder, id, why) in &folders {
+                    let on = why.is_none() && !self.dups.unticked.contains(id);
                     let name = env.tr.t(folder.name_key());
                     let size = env.tr.size(view.alloc(*id));
                     let path = tree.path_lossy(*id);
-                    if check_row(ui, env, &name, None, &size, on, &path) {
+                    let why = why.map(|w: Denial| env.tr.t(w.key()));
+                    let enabled = why.is_none();
+                    let why = why.as_deref();
+                    if check_row(ui, env, &name, why, &size, on, enabled, &path) {
                         if on {
                             self.dups.unticked.insert(*id);
                         } else {
@@ -364,11 +446,11 @@ impl Explore {
                         (name, Some(path.as_str()))
                     };
                     let size = env.tr.size(view.alloc(id));
-                    if check_row(ui, env, &name, detail, &size, on, &path) {
+                    if check_row(ui, env, &name, detail, &size, on, true, &path) {
                         self.dups.extra_ticked = (!on).then_some(id);
                     }
                 }
-                ui.add_space(14.0);
+                ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
                 widgets::section_label(ui, &pal, &env.tr.t("dup-min-size"));
                 ui.horizontal(|ui| {
@@ -377,7 +459,7 @@ impl Explore {
                         ui.radio_value(&mut self.dups.min_size, bytes, env.tr.t(key));
                     }
                 });
-                ui.add_space(18.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     let label = env.tr.t("dup-search");
                     let r = widgets::button(
@@ -498,7 +580,7 @@ impl Explore {
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 let results = &outcome.results;
-                let n = results.sets.len() as u64;
+                let n = results.sets().len() as u64;
                 let free = results.recoverable();
                 let headline = if n == 0 {
                     env.tr.t("dup-none-title")
@@ -545,6 +627,7 @@ impl Explore {
                 if !outcome.left_out.is_empty() {
                     let line = left_out_line(env, &outcome.left_out);
                     let r = ui.link(line);
+                    take_focus_back(ui.ctx(), self.dups.return_focus, Opener::LeftOut, &r);
                     if r.has_focus() {
                         widgets::focus_ring(ui.painter(), &pal, r.rect.expand2(vec2(3.0, 1.0)), 4);
                     }
@@ -578,28 +661,27 @@ impl Explore {
             results.keep_all(how);
         }
         for a in actions {
-            let set = |results: &mut Results, id: u32| results.sets.iter().position(|s| s.id == id);
             match a {
                 ListAction::Toggle(id, node) => {
-                    if let Some(s) = set(results, id)
-                        && let Some(c) = results.sets[s].copies.iter().position(|c| c.node == node)
+                    if let Some(s) = results.by_id_mut(id)
+                        && let Some(c) = s.copies.iter().position(|c| c.node == node)
                     {
-                        results.sets[s].toggle(c);
+                        s.toggle(c);
                     }
                 }
                 ListAction::Open(id, open) => {
-                    if let Some(s) = set(results, id) {
-                        results.sets[s].open = open;
+                    if let Some(s) = results.by_id_mut(id) {
+                        s.open = open;
                     }
                 }
                 ListAction::Keep(id, how) => {
-                    if let Some(s) = set(results, id) {
-                        results.sets[s].keep(how);
+                    if let Some(s) = results.by_id_mut(id) {
+                        s.keep(how);
                     }
                 }
                 ListAction::Clear(id) => {
-                    if let Some(s) = set(results, id) {
-                        results.sets[s].clear();
+                    if let Some(s) = results.by_id_mut(id) {
+                        s.clear();
                     }
                 }
                 ListAction::Reveal(path) => self.reveal(&path, env.tr, now),
@@ -626,7 +708,7 @@ impl Explore {
         results: &Results,
         actions: &mut Vec<ListAction>,
     ) {
-        let rows = flat_rows(results);
+        let rows = &results.figures().rows;
         let width = ui.available_width();
         let (all, _) =
             ui.allocate_exact_size(vec2(width, rows.len() as f32 * ROW_H), Sense::hover());
@@ -655,7 +737,7 @@ impl Explore {
         let mut focused = None;
         for i in drawn {
             let (s, c) = rows[i];
-            let set = &results.sets[s];
+            let set = &results.sets()[s];
             let rect = row_rect(i);
             let id = egui::Id::unique(("dup-row", set.id, c.map(|c| set.copies[c].node)));
             let resp = match c {
@@ -689,7 +771,7 @@ impl Explore {
             );
         });
         let (s, c) = rows[from];
-        let set = &results.sets[s];
+        let set = &results.sets()[s];
         let mut to = ui.input_mut(|i| key_target(i, from, rows.len()));
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) && c.is_none() {
             actions.push(ListAction::Open(set.id, true));
@@ -729,8 +811,12 @@ impl Explore {
             args!["n" => copies, "count" => env.tr.int(copies), "size" => env.tr.size(each)],
         );
         let free = set.recoverable();
+        // A sentence instead of a figure, drawn quieter.
+        let none = free == 0;
         let figure = if set.nothing_because_of_links() {
             env.tr.t("dup-group-links")
+        } else if none {
+            env.tr.t("dup-group-none")
         } else {
             env.tr
                 .ta("dup-group-upto", args!["size" => env.tr.size(free)])
@@ -780,7 +866,7 @@ impl Explore {
         let figure_right = menu_rect.left() - 12.0;
         let figure_galley = ui.painter().layout_no_wrap(
             figure.clone(),
-            if set.nothing_because_of_links() {
+            if none {
                 FontId::proportional(12.0)
             } else {
                 theme::font_semibold(14.0)
@@ -791,11 +877,7 @@ impl Explore {
         ui.painter().galley(
             pos2(figure_left, cy - figure_galley.size().y / 2.0),
             figure_galley,
-            if set.nothing_because_of_links() {
-                pal.text_muted
-            } else {
-                pal.text
-            },
+            if none { pal.text_muted } else { pal.text },
         );
         let w = (figure_left - 12.0 - x).max(40.0);
         widgets::clipped_text(
@@ -859,18 +941,24 @@ impl Explore {
         let resp = ui.interact(rect, id, Sense::click());
         let name = file_name(&c.path);
         let folder = folder_of(&c.path);
-        let (y, m, d) = self.dups.source.date(unix_seconds(c.modified));
-        let date = env.tr.date(y, m, d);
+        let date = if c.undated() {
+            env.tr.t("dup-no-date")
+        } else {
+            let (y, m, d) = self.dups.source.date(unix_seconds(c.modified));
+            env.tr.date(y, m, d)
+        };
         let (status, why) = match blocked {
             Some(Blocked::LastCopy) => (env.tr.t("dup-stays"), env.tr.t("dup-stays-why")),
             Some(Blocked::InBasket) => (env.tr.t("details-in-basket"), env.tr.t("dup-basket-why")),
             Some(Blocked::Linked) => (env.tr.t("dup-linked"), env.tr.t("dup-linked-why")),
             None => (String::new(), String::new()),
         };
-        let mut label = format!(
-            "{name}, {folder}, {}",
+        let modified = if c.undated() {
+            date.clone()
+        } else {
             env.tr.ta("dup-modified", args!["detail" => date.clone()])
-        );
+        };
+        let mut label = format!("{name}, {folder}, {modified}");
         if !status.is_empty() {
             label = format!("{label}, {status}. {why}");
         }
@@ -1016,7 +1104,7 @@ impl Explore {
                 .dups
                 .outcome
                 .as_ref()
-                .is_some_and(|o| !o.results.sets.is_empty())
+                .is_some_and(|o| !o.results.sets().is_empty())
     }
 
     /// The bar at the bottom: what is ticked and the way to the confirmation. The basket is another operation.
@@ -1051,9 +1139,10 @@ impl Explore {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = env.tr.t("dup-send");
-                if widgets::button(ui, env, ButtonStyle::Primary, None, &label, n > 0 && idle)
-                    .clicked()
-                {
+                let r =
+                    widgets::button(ui, env, ButtonStyle::Primary, None, &label, n > 0 && idle);
+                take_focus_back(&ctx, self.dups.return_focus, Opener::Send, &r);
+                if r.clicked() {
                     self.dups
                         .start_approval(&ctx, env.backend, &self.flow.basket, false);
                 }
@@ -1092,6 +1181,7 @@ impl Explore {
         }
         if back {
             self.dups.stage = Stage::Idle;
+            self.dups.focus_back(Opener::Send);
         }
         if cancel_run && let Stage::Running(r) = &mut self.dups.stage {
             r.progress.cancel();
@@ -1110,9 +1200,13 @@ impl Explore {
         let pal = env.pal;
         let Some(outcome) = &self.dups.outcome else {
             self.dups.left_out_open = false;
+            self.dups.left_out_lines.clear();
             return;
         };
-        let lines = left_out_details(env, &outcome.left_out, &self.tree);
+        if self.dups.left_out_lines.is_empty() {
+            self.dups.left_out_lines = left_out_details(env, &outcome.left_out, &self.tree);
+        }
+        let lines = &self.dups.left_out_lines;
         let mut close = false;
         let frame = egui::Frame::new()
             .fill(pal.surface)
@@ -1128,20 +1222,12 @@ impl Explore {
                     .auto_shrink([false, true])
                     .max_height(ctx.content_rect().height() - 230.0)
                     .show(ui, |ui| {
-                        for (heading, items) in &lines {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(heading)
-                                        .font(theme::font_semibold(14.0))
-                                        .color(pal.text),
-                                )
-                                .wrap(),
-                            );
-                            for item in items {
-                                path_line(ui, &pal, item, "");
-                            }
-                            ui.add_space(10.0);
-                        }
+                        keyboard_scroll(ui);
+                        rows_in_sight(ui, lines.len(), LINE_H, |ui, i| match &lines[i] {
+                            LeftLine::Heading(text) => heading_line(ui, &pal, text),
+                            LeftLine::Path(path) => path_line(ui, &pal, path, ""),
+                            LeftLine::Gap => {}
+                        });
                     });
                 ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1152,9 +1238,12 @@ impl Explore {
                         r.request_focus();
                     }
                 });
+                hold_vertical_arrows(ui);
             });
         if close || modal.should_close() {
             self.dups.left_out_open = false;
+            self.dups.left_out_lines.clear();
+            self.dups.focus_back(Opener::LeftOut);
         }
     }
 
@@ -1178,10 +1267,15 @@ impl Explore {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| back = summary_body(ui, env, report));
+                    .show(ui, |ui| {
+                        keyboard_scroll(ui);
+                        back = summary_body(ui, env, report);
+                    });
+                hold_vertical_arrows(ui);
             });
         if back {
             self.dups.close_summary();
+            self.dups.focus_back(Opener::Send);
         }
     }
 }
@@ -1235,49 +1329,62 @@ fn rejection_key(r: RootRejection) -> &'static str {
     }
 }
 
+/// A line of the detail of what was left out.
+#[derive(Clone, Debug)]
+pub(crate) enum LeftLine {
+    Heading(String),
+    Path(String),
+    Gap,
+}
+
 /// Headings and paths of the detail, cloud-only files first.
-fn left_out_details(
-    env: &Env,
-    l: &LeftOut,
-    tree: &tesela_model::Tree,
-) -> Vec<(String, Vec<String>)> {
+fn left_out_details(env: &Env, l: &LeftOut, tree: &tesela_model::Tree) -> Vec<LeftLine> {
     let mut out = Vec::new();
+    let mut section = |heading: String, ids: &[NodeId]| {
+        out.push(LeftLine::Heading(heading));
+        out.extend(ids.iter().map(|&id| LeftLine::Path(tree.path_lossy(id))));
+        out.push(LeftLine::Gap);
+    };
     let mut reasons = SkipReason::ALL;
     reasons.sort_by_key(|&r| r != SkipReason::CloudOnly);
     for r in reasons {
         let n = l.skipped[r as usize];
         if n > 0 {
-            let text = env
-                .tr
-                .ta(skip_key(r), args!["n" => n, "count" => env.tr.int(n)]);
-            out.push((text, Vec::new()));
+            let args = args!["n" => n, "count" => env.tr.int(n)];
+            section(env.tr.ta(skip_key(r), args), &[]);
         }
     }
-    let paths = |ids: &[NodeId]| {
-        ids.iter()
-            .map(|&id| tree.path_lossy(id))
-            .collect::<Vec<_>>()
-    };
     if !l.project_folders.is_empty() {
-        out.push((env.tr.t("dup-left-projects"), paths(&l.project_folders)));
+        section(env.tr.t("dup-left-projects"), &l.project_folders);
     }
     for &(id, why) in &l.rejected_roots {
-        out.push((env.tr.t(rejection_key(why)), vec![tree.path_lossy(id)]));
+        section(env.tr.t(rejection_key(why)), &[id]);
     }
     if !l.partial_roots.is_empty() {
-        out.push((env.tr.t("dup-left-partial"), paths(&l.partial_roots)));
+        section(env.tr.t("dup-left-partial"), &l.partial_roots);
     }
     if l.unlisted_folders > 0 {
         let n = l.unlisted_folders;
-        out.push((
-            env.tr.ta(
-                "dup-left-unlisted",
-                args!["n" => n, "count" => env.tr.int(n)],
-            ),
-            Vec::new(),
-        ));
+        let args = args!["n" => n, "count" => env.tr.int(n)];
+        section(env.tr.ta("dup-left-unlisted", args), &[]);
     }
     out
+}
+
+/// A heading that takes one row of a virtualised list; in full when hovered.
+fn heading_line(ui: &mut Ui, pal: &Palette, text: &str) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), LINE_H), Sense::hover());
+    widgets::clipped_text(
+        ui.painter(),
+        pos2(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        theme::font_semibold(14.0),
+        pal.text,
+        rect.width(),
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.to_string()));
+    resp.on_hover_text(text);
 }
 
 /// One line with a path, elided in the middle, and something on the right.
@@ -1337,7 +1444,7 @@ fn section_header(ui: &mut Ui, env: &mut Env, icon: Icon, text: &str, size: &str
 }
 
 fn approving_ui(ctx: &egui::Context, env: &mut Env, cancel: &mut bool) {
-    egui::Modal::new(egui::Id::unique("tesela-dup-approving")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("tesela-dup-approving")).show(ctx, |ui| {
         ui.set_width(420.0);
         ui.horizontal(|ui| {
             widgets::busy(ui, env.animate, 18.0, env.pal.accent);
@@ -1345,10 +1452,17 @@ fn approving_ui(ctx: &egui::Context, env: &mut Env, cancel: &mut bool) {
         });
         ui.add_space(8.0);
         let label = env.tr.t("cancel");
-        if widgets::button(ui, env, ButtonStyle::Secondary, None, &label, true).clicked() {
+        let r = widgets::button(ui, env, ButtonStyle::Secondary, None, &label, true);
+        if ui.memory(|m| m.focused()).is_none() {
+            r.request_focus();
+        }
+        if r.clicked() {
             *cancel = true;
         }
     });
+    if modal.should_close() {
+        *cancel = true;
+    }
 }
 
 /// Why a copy was not sent, in words.
@@ -1412,6 +1526,7 @@ fn confirm_ui(
                 .auto_shrink([false, true])
                 .max_height(ctx.content_rect().height() - 190.0)
                 .show(ui, |ui| {
+                    keyboard_scroll(ui);
                     egui::Frame::new()
                         .inner_margin(Margin::symmetric(28, 24))
                         .show(ui, |ui| confirm_body(ui, env, p, c));
@@ -1468,6 +1583,7 @@ fn confirm_ui(
                         });
                     });
                 });
+            hold_vertical_arrows(ui);
         });
     if modal.should_close() {
         *back = true;
@@ -1476,7 +1592,14 @@ fn confirm_ui(
 
 fn confirm_body(ui: &mut Ui, env: &mut Env, p: &DupPreview, c: &Confirm) {
     let pal = env.pal;
-    title(ui, &pal, &env.tr.t("dup-confirm-title"), 24.0);
+    let dry = env.dry_run;
+    let said = |real: &'static str, simulated: &'static str| if dry { simulated } else { real };
+    title(
+        ui,
+        &pal,
+        &env.tr.t(said("dup-confirm-title", "dup-confirm-title-dry")),
+        24.0,
+    );
     let n = p.items.len() as u64;
     let groups = p.groups as u64;
     muted(
@@ -1489,19 +1612,20 @@ fn confirm_body(ui: &mut Ui, env: &mut Env, p: &DupPreview, c: &Confirm) {
                 "count" => env.tr.int(n),
                 "done" => groups,
                 "total" => env.tr.int(groups),
-                "size" => env.tr.size(p.bytes())
+                "size" => env.tr.size(c.sums.bytes)
             ],
         ),
     );
     ui.add_space(6.0);
-    ui.add(egui::Label::new(RichText::new(env.tr.t("dup-confirm-kept")).color(pal.text)).wrap());
+    let kept = env.tr.t(said("dup-confirm-kept", "dup-confirm-kept-dry"));
+    ui.add(egui::Label::new(RichText::new(kept).color(pal.text)).wrap());
     if env.dry_run {
         ui.add_space(6.0);
         note_line(ui, &pal, &env.tr.t("confirm-dry-banner"), true);
     }
     if c.reconfirm {
         ui.add_space(6.0);
-        note_line(ui, &pal, &env.tr.t("confirm-reconfirm"), true);
+        note_line(ui, &pal, &env.tr.t("dup-reconfirm"), true);
     }
     ui.add_space(14.0);
     if !p.items.is_empty() {
@@ -1509,30 +1633,28 @@ fn confirm_body(ui: &mut Ui, env: &mut Env, p: &DupPreview, c: &Confirm) {
             ui,
             env,
             Icon::Delete,
-            &env.tr.t("confirm-group-recycle"),
-            &env.tr.size(p.bytes()),
+            &env.tr
+                .t(said("confirm-group-recycle", "dup-confirm-group-dry")),
+            &env.tr.size(c.sums.bytes),
         );
         ui.add_space(4.0);
-        let mut largest: Vec<_> = p.items.iter().collect();
-        largest.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+        let order = &c.sums.order;
         let shown = if c.show_all {
-            largest.len()
+            order.len()
         } else {
-            largest.len().min(LARGEST)
+            order.len().min(LARGEST)
         };
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for item in &largest[..shown] {
-                path_line(
-                    ui,
-                    &pal,
-                    &item.path.display().to_string(),
-                    &env.tr.size(item.bytes),
-                );
-            }
+        rows_in_sight(ui, shown, LINE_H, |ui, i| {
+            let item = &p.items[order[i]];
+            path_line(
+                ui,
+                &pal,
+                &item.path.display().to_string(),
+                &env.tr.size(item.bytes),
+            );
         });
-        if shown < largest.len() {
-            let more = (largest.len() - shown) as u64;
+        if shown < order.len() {
+            let more = (order.len() - shown) as u64;
             muted(
                 ui,
                 &pal,
@@ -1542,7 +1664,7 @@ fn confirm_body(ui: &mut Ui, env: &mut Env, p: &DupPreview, c: &Confirm) {
                 ),
             );
         }
-        let cloud = p.items.iter().filter(|i| i.cloud_synced).count() as u64;
+        let cloud = c.sums.cloud;
         if cloud > 0 {
             ui.add_space(6.0);
             note_line(
@@ -1558,23 +1680,23 @@ fn confirm_body(ui: &mut Ui, env: &mut Env, p: &DupPreview, c: &Confirm) {
         ui.add_space(16.0);
     }
     if !p.unfit.is_empty() {
-        let sum = p.unfit.iter().map(|u| u.bytes).sum();
         section_header(
             ui,
             env,
             Icon::Warning,
             &env.tr.t("confirm-group-kept"),
-            &env.tr.size(sum),
+            &env.tr.size(c.sums.unfit_bytes),
         );
         ui.add_space(4.0);
-        for u in &p.unfit {
+        rows_in_sight(ui, p.unfit.len(), LINE_H, |ui, i| {
+            let u = &p.unfit[i];
             path_line(
                 ui,
                 &pal,
                 &u.path.display().to_string(),
                 &env.tr.t(unfit_reason_key(u.reason)),
             );
-        }
+        });
         ui.add_space(16.0);
     }
     if !p.rejected.is_empty() {
@@ -1590,14 +1712,27 @@ fn confirm_body(ui: &mut Ui, env: &mut Env, p: &DupPreview, c: &Confirm) {
             "",
         );
         ui.add_space(4.0);
-        for r in &p.rejected {
+        rows_in_sight(ui, p.rejected.len(), REJECTED_H, |ui, i| {
+            let r = &p.rejected[i];
             let mut why = reason_text(env, r.reason);
             if let Some(k) = r.kept_problem {
                 why = format!("{why}: {}", reason_text(env, k));
             }
             path_line(ui, &pal, &r.path.display().to_string(), "");
-            note_line(ui, &pal, &why, false);
-        }
+            let (rect, resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+            widgets::clipped_text(
+                ui.painter(),
+                pos2(rect.left(), rect.center().y),
+                Align2::LEFT_CENTER,
+                &why,
+                FontId::proportional(12.0),
+                pal.text_muted,
+                rect.width(),
+            );
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, why.clone()));
+            resp.on_hover_text(&why);
+        });
     }
 }
 
@@ -1625,6 +1760,7 @@ fn running_ui(ctx: &egui::Context, env: &mut Env, r: &mut Running, cancel: &mut 
             let phase = match r.progress.phase() {
                 Phase::Preparing => "run-phase-preparing",
                 Phase::Verifying | Phase::Done => "run-phase-verify",
+                _ if r.dry => "dup-run-phase-dry",
                 _ => "dup-run-phase",
             };
             ui.horizontal(|ui| {
@@ -1665,7 +1801,12 @@ fn running_ui(ctx: &egui::Context, env: &mut Env, r: &mut Running, cancel: &mut 
             }
             if r.close_blocked {
                 ui.add_space(6.0);
-                note_line(ui, &pal, &env.tr.t("run-close-blocked"), true);
+                let key = if r.dry {
+                    "dup-close-blocked-dry"
+                } else {
+                    "dup-close-blocked"
+                };
+                note_line(ui, &pal, &env.tr.t(key), true);
             }
             ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1685,16 +1826,22 @@ pub(crate) fn warning_lines(env: &Env, r: &DupReport) -> Vec<String> {
     let n = |k: &str, n: u64| tr.ta(k, args!["n" => n, "count" => tr.int(n)]);
     let mut v = Vec::new();
     if r.cancelled {
-        v.push(tr.t("dup-sum-cancelled"));
+        v.push(tr.t(if r.dry_run {
+            "dup-sum-cancelled-dry"
+        } else if r.recycled > 0 || r.recycled_other > 0 {
+            "dup-sum-cancelled"
+        } else {
+            "dup-sum-cancelled-none"
+        }));
     }
     if r.log_failed {
-        v.push(tr.t("sum-log-failed"));
+        v.push(tr.t("dup-sum-log-failed"));
     }
     if r.log_truncated {
-        v.push(tr.t("sum-log-truncated"));
+        v.push(tr.t("dup-sum-log-truncated"));
     }
     if r.deleted_unexpectedly > 0 {
-        v.push(n("sum-unexpected", r.deleted_unexpectedly));
+        v.push(n("dup-sum-unexpected", r.deleted_unexpectedly));
     }
     if let Some(code) = r.shell_error {
         v.push(tr.ta(
@@ -1723,6 +1870,19 @@ pub(crate) fn warning_lines(env: &Env, r: &DupReport) -> Vec<String> {
         v.push(n("sum-unverified", r.unverified));
     }
     v
+}
+
+/// The heading of a summary: it only says that something was sent when something was.
+pub(crate) fn summary_head_key(r: &DupReport) -> &'static str {
+    match (r.dry_run, r.recycled) {
+        (true, 0) => "dup-sum-dry-none",
+        (true, _) => "dup-sum-dry",
+        (false, 0) if r.deleted_unexpectedly + r.recycled_other + r.unverified > 0 => {
+            "dup-sum-unconfirmed"
+        }
+        (false, 0) => "dup-sum-none",
+        (false, _) => "dup-sum-head",
+    }
 }
 
 /// Copies not sent, counted by reason, in the order the reasons first appear.
@@ -1763,11 +1923,7 @@ fn summary_body(ui: &mut Ui, env: &mut Env, r: &DupReport) -> bool {
             color,
         );
         ui.add_space(6.0);
-        let head = env.tr.t(if r.dry_run {
-            "dup-sum-dry"
-        } else {
-            "dup-sum-head"
-        });
+        let head = env.tr.t(summary_head_key(r));
         ui.label(RichText::new(&head).size(15.0).color(pal.text_muted));
         let big = env.tr.ta(
             "dup-sum-copies",

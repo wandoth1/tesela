@@ -607,14 +607,18 @@ view-duplicates = Duplicates
 dup-chip-searching = Searching…
 dup-menu-here = Find duplicates here
 dup-menu-busy = A search is already running
-dup-menu-off-limits = Windows, programs and AppData are not searched
+dup-denied-own = Tesela is running from this folder
+dup-denied-own-inside = It is inside the folder Tesela is running from
+dup-denied-appdata = AppData is not searched
+dup-denied-programs = This is a Windows or program folder
+dup-denied-protected = This is a protected folder
 dup-folder-desktop = Desktop
 dup-folder-documents = Documents
 dup-folder-pictures = Pictures
 dup-folder-videos = Videos
 dup-folder-music = Music
 dup-setup-title = Find duplicate files
-dup-setup-text = Compares what is inside the files, not their names. It does not look in Windows, programs or AppData, and it never ticks anything by itself.
+dup-setup-text = Compares what is inside the files, not their names. It does not look in AppData or in the known Windows and program folders, though programs may keep files elsewhere. It never ticks anything by itself.
 dup-partial-scan = The analysis did not finish: only what was analyzed is searched.
 dup-where = Where to look
 dup-no-folders = None of your folders is inside what was analyzed.
@@ -646,7 +650,8 @@ dup-subtitle =
 dup-new-search = New search
 dup-may-share = On this drive copies can share space: less may be recovered.
 dup-all-groups = In every group:
-dup-by-date = Oldest and newest go by the modification date.
+dup-by-date = Oldest and newest go by the modification date; with equal dates the shortest path is kept.
+dup-no-date = no date
 dup-keep-oldest = Keep the oldest
 dup-keep-newest = Keep the newest
 dup-keep-shortest = Keep the shortest path
@@ -659,6 +664,7 @@ dup-group-detail =
     }
 dup-group-upto = up to { $size }
 dup-group-links = Hard links: frees no space
+dup-group-none = Would free no space now
 dup-stays = Stays
 dup-stays-why = This is the copy that stays. Untick another one to tick this one.
 dup-basket-why = The basket already includes it, so it does not count as the copy that stays.
@@ -722,7 +728,7 @@ dup-skip-identity =
        *[other] { $count } files cannot be told apart reliably.
     }
 dup-left-projects = Project folders, which are not compared:
-dup-root-denied = Windows, programs and AppData are not searched:
+dup-root-denied = Folders that are not searched (AppData, Windows, programs or protected):
 dup-root-link = The chosen folder is a link and is not followed:
 dup-root-project = The chosen folder belongs to a project:
 dup-root-unreadable = The chosen folder could not be read:
@@ -733,6 +739,7 @@ dup-left-unlisted =
        *[other] { $count } folders could not be listed: a copy may be missing.
     }
 dup-confirm-title = Review before sending
+dup-confirm-title-dry = Review before simulating
 dup-confirm-subtitle =
     { $n ->
         [one] { $count } copy
@@ -742,6 +749,8 @@ dup-confirm-subtitle =
        *[other] { $total } groups
     } · { $size }
 dup-confirm-kept = At least one copy of each group stays, and the others are compared with it again just before they are sent.
+dup-confirm-kept-dry = At least one copy of each group would stay. The simulation compares the others with it again and sends nothing.
+dup-confirm-group-dry = Would go to the Recycle Bin · nothing is sent
 dup-confirm-cloud =
     { $n ->
         [one] { $count } copy is synced with OneDrive: deleting it also removes it from the cloud.
@@ -756,9 +765,21 @@ dup-go = Send to the Recycle Bin
 dup-go-dry = Simulate sending
 dup-run-title = Sending to the Recycle Bin…
 dup-run-phase = Comparing again and sending…
+dup-run-phase-dry = Comparing again…
 dup-run-read = Read again: { $done } of { $total }
 dup-run-copies = Copies: { $done } of { $total }
+dup-close-blocked = Wait for it to finish or cancel: closing now would leave the sending half done.
+dup-close-blocked-dry = Wait for the simulation to finish, or cancel it, before closing.
+dup-reconfirm = Something changed since you confirmed (what fits in the Recycle Bin). Review it again before sending.
+dup-no-log = The log could not be created, so nothing was sent. Check that the Tesela data folder (in your local app data) is writable and try again. Simulation still works without a log.
+dup-elevated = Tesela is running as administrator; for safety, it only sends to the Recycle Bin without elevation. Close it and open it normally.
+dup-approve-failed = The check was stopped by an error. Nothing was sent: try again.
+dup-dry-failed = The simulation was stopped by an error. Nothing was sent.
+dup-send-failed = Sending was stopped by an error. Some copies may already be in the Recycle Bin: look there. The results have been dropped; run a new search.
 dup-sum-head = Sent to the Recycle Bin
+dup-sum-none = Nothing was sent to the Recycle Bin
+dup-sum-unconfirmed = No sending could be confirmed
+dup-sum-dry-none = Simulation: nothing would have been sent
 dup-sum-dry = Simulation: this is what would have been sent
 dup-sum-copies =
     { $n ->
@@ -767,6 +788,15 @@ dup-sum-copies =
     }
 dup-sum-freed = The space is freed when you empty the Recycle Bin.
 dup-sum-cancelled = You cancelled: what already reached the Recycle Bin stays there.
+dup-sum-cancelled-none = You cancelled.
+dup-sum-cancelled-dry = You cancelled the simulation.
+dup-sum-log-failed = The log could not be written, so it stopped at the next safe point and nothing else was touched. What had already been done may not be fully recorded.
+dup-sum-log-truncated = The log reached its maximum size and stopped recording: what came afterwards is not in it.
+dup-sum-unexpected =
+    { $n ->
+        [one] { $count } copy was deleted permanently, or its contents changed or lost a part, while Windows was processing it, instead of going to the Recycle Bin (for example because it did not fit). Check Tesela's log and the Recycle Bin.
+       *[other] { $count } copies were deleted permanently, or their contents changed or lost a part, while Windows was processing them, instead of going to the Recycle Bin (for example because they did not fit). Check Tesela's log and the Recycle Bin.
+    }
 dup-sum-not-sent = Not sent
 dup-sum-reason = { $count }: { $detail }
 dup-sum-back = Back to duplicates

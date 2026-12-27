@@ -5,15 +5,18 @@
 
 use crate::clean::{VolumeCtx, abort_without_log, blocked_by_elevation, unix_now};
 use crate::dups::select::{Keep, Results};
-use crate::dups::source::{DupSource, Found, Request, SearchProgress, UserFolder, is_off_limits};
-use crate::dups::view::ListState;
+use crate::dups::source::{
+    Denial, DupSource, Found, Ground, Request, SearchProgress, UserFolder, denial,
+};
+use crate::dups::view::{LeftLine, ListState};
 use crate::treepath::Locator;
 use crossbeam_channel::{Receiver, TryRecvError};
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tesela_cleaner::duplicates::{DupReason, DupReport, DupStatus};
+use tesela_cleaner::duplicates::{DupPreview, DupReason, DupReport, DupStatus};
 use tesela_cleaner::log::{HistoryEntry, history_append};
 use tesela_cleaner::paths::PathKey;
 use tesela_cleaner::{
@@ -84,6 +87,41 @@ pub(crate) struct Confirm {
     pub reconfirm: bool,
     /// The initial focus has been given.
     pub focused: bool,
+    pub sums: Sums,
+}
+
+/// What the confirmation shows about the whole preview, worked out once: it is drawn on every frame.
+pub(crate) struct Sums {
+    /// The items of the preview, largest first.
+    pub order: Vec<usize>,
+    pub bytes: u64,
+    pub cloud: u64,
+    pub unfit_bytes: u64,
+}
+
+impl Sums {
+    fn of(p: &DupPreview) -> Sums {
+        let mut order: Vec<usize> = (0..p.items.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (a, b) = (&p.items[a], &p.items[b]);
+            b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path))
+        });
+        Sums {
+            order,
+            bytes: p.bytes(),
+            cloud: p.items.iter().filter(|i| i.cloud_synced).count() as u64,
+            unfit_bytes: p.unfit.iter().map(|u| u.bytes).sum(),
+        }
+    }
+}
+
+/// A control a window was opened from: the focus goes back to it when the window closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Opener {
+    /// "Send to the Recycle Bin".
+    Send,
+    /// The line about what was left out.
+    LeftOut,
 }
 
 pub(crate) struct Running {
@@ -150,9 +188,9 @@ fn send(
 /// The message for a sending that was refused before touching anything.
 fn refusal_key(e: &ExecError) -> &'static str {
     match e {
-        ExecError::LogRequired => "confirm-no-log",
-        ExecError::Elevated => "confirm-elevated",
-        ExecError::NeedsReconfirm(_) => "confirm-reconfirm",
+        ExecError::LogRequired => "dup-no-log",
+        ExecError::Elevated => "dup-elevated",
+        ExecError::NeedsReconfirm(_) => "dup-reconfirm",
     }
 }
 
@@ -161,8 +199,10 @@ pub(crate) struct Dups {
     pub source: Arc<dyn DupSource>,
     /// What the results list remembers between frames.
     pub list: ListState,
-    /// The user's folders inside the tree (located on first use).
-    known: Option<Vec<(UserFolder, NodeId)>>,
+    /// The user's folders inside the tree, with why they cannot be searched (located on first use).
+    known: Option<Vec<(UserFolder, NodeId, Option<Denial>)>>,
+    /// Where the scan really is (asked on first use).
+    ground: OnceCell<Ground>,
     /// User folders the user unticked (they start ticked).
     pub unticked: HashSet<NodeId>,
     /// The extra folder, when the user ticked it.
@@ -182,6 +222,13 @@ pub(crate) struct Dups {
     basket_seen: Option<u64>,
     /// The "left out" detail is open.
     pub left_out_open: bool,
+    /// Its lines, built when it opens.
+    pub left_out_lines: Vec<LeftLine>,
+    /// The sending stopped by an error: said until a new search.
+    pub send_failed: bool,
+    /// The control to give the focus back to, and for how many more frames to try (counted down by `poll`, so that a
+    /// control that cannot take it now does not take it later).
+    pub return_focus: Option<(Opener, u8)>,
 }
 
 impl Drop for Dups {
@@ -240,6 +287,7 @@ impl Dups {
             source,
             list: ListState::default(),
             known: None,
+            ground: OnceCell::new(),
             unticked: HashSet::new(),
             extra_ticked: None,
             forced: None,
@@ -252,6 +300,9 @@ impl Dups {
             notice: None,
             basket_seen: None,
             left_out_open: false,
+            left_out_lines: Vec::new(),
+            send_failed: false,
+            return_focus: None,
         }
     }
 
@@ -259,37 +310,47 @@ impl Dups {
     // Setup
     // -----------------------------------------------------------------------------------------------------------------
 
+    /// Why a search does not look in `id`, if it does not.
+    pub fn denial(&self, tree: &Tree, protection: &Protection, id: NodeId) -> Option<Denial> {
+        let ground = self
+            .ground
+            .get_or_init(|| self.source.ground(&tree.path(tree.root())));
+        denial(tree, id, protection, ground)
+    }
+
     /// Can a search look in `id`: a folder that exists and is not off limits.
-    pub fn searchable(view: View<'_>, protection: &Protection, id: NodeId) -> bool {
+    pub fn searchable(&self, view: View<'_>, protection: &Protection, id: NodeId) -> bool {
         let tree = view.tree();
         tree.node(id).is_dir()
             && view.is_visible(id)
             && crate::describe::special(tree, id).is_none()
-            && !is_off_limits(tree, id, protection)
+            && self.denial(tree, protection, id).is_none()
     }
 
-    /// The user's folders inside the tree that can be searched.
+    /// The user's folders inside the tree, each with why it cannot be searched, if it cannot.
     pub fn folders(
         &mut self,
         view: View<'_>,
         protection: &Protection,
-    ) -> Vec<(UserFolder, NodeId)> {
-        let source = &self.source;
-        let known = self.known.get_or_insert_with(|| {
+    ) -> Vec<(UserFolder, NodeId, Option<Denial>)> {
+        if self.known.is_none() {
             let tree = view.tree();
             let mut locator = Locator::new(tree);
             let mut seen = HashSet::new();
-            source
+            let found = self
+                .source
                 .user_folders()
                 .into_iter()
                 .filter_map(|(f, path)| Some((f, locator.locate(&path)?)))
-                .filter(|&(_, id)| tree.node(id).is_dir() && !is_off_limits(tree, id, protection))
-                .filter(|&(_, id)| seen.insert(id))
-                .collect()
-        });
-        known
+                .filter(|&(_, id)| tree.node(id).is_dir() && seen.insert(id))
+                .map(|(f, id)| (f, id, self.denial(tree, protection, id)))
+                .collect();
+            self.known = Some(found);
+        }
+        self.known
             .iter()
-            .filter(|(_, id)| view.is_visible(*id))
+            .flatten()
+            .filter(|(_, id, _)| view.is_visible(*id))
             .copied()
             .collect()
     }
@@ -304,7 +365,7 @@ impl Dups {
     ) -> Option<NodeId> {
         let folders = self.folders(view, protection);
         let id = self.forced.unwrap_or(current);
-        (!folders.iter().any(|&(_, k)| k == id) && Dups::searchable(view, protection, id))
+        (!folders.iter().any(|&(_, k, _)| k == id) && self.searchable(view, protection, id))
             .then_some(id)
     }
 
@@ -319,7 +380,8 @@ impl Dups {
         let mut roots: Vec<NodeId> = self
             .folders(view, protection)
             .into_iter()
-            .map(|(_, id)| id)
+            .filter(|(_, _, why)| why.is_none())
+            .map(|(_, id, _)| id)
             .filter(|id| !self.unticked.contains(id))
             .collect();
         roots.extend(extra.filter(|&id| self.extra_ticked == Some(id)));
@@ -331,10 +393,10 @@ impl Dups {
         let folders = self.folders(view, protection);
         self.unticked = folders
             .iter()
-            .map(|&(_, id)| id)
+            .map(|&(_, id, _)| id)
             .filter(|&id| id != node)
             .collect();
-        let known = folders.iter().any(|&(_, id)| id == node);
+        let known = folders.iter().any(|&(_, id, _)| id == node);
         self.forced = (!known).then_some(node);
         self.extra_ticked = (!known).then_some(node);
         self.page = Page::Setup;
@@ -379,6 +441,7 @@ impl Dups {
         let Some(request) = self.request(tree, overlay.as_deref(), protection, current) else {
             return;
         };
+        self.send_failed = false;
         let (tx, rx) = crossbeam_channel::bounded(1);
         let progress = Arc::new(SearchProgress::default());
         let cancel = Arc::new(AtomicBool::new(false));
@@ -482,7 +545,8 @@ impl Dups {
         }
     }
 
-    /// Drops from the results what a cleaning (or this screen) removed.
+    /// Drops from the results what a cleaning (or this screen) removed. An entry that only lost part of its contents
+    /// says nothing about which files are gone: what is under it stays listed, and approval checks it anyway.
     pub fn prune_removed(&mut self, removed: &[Removed]) {
         if removed.is_empty() {
             return;
@@ -490,7 +554,14 @@ impl Dups {
         if let Some(s) = &mut self.search {
             s.removed.extend_from_slice(removed);
         }
-        let gone: Vec<PathKey> = removed.iter().map(|r| PathKey::new(&r.path)).collect();
+        let gone: Vec<PathKey> = removed
+            .iter()
+            .filter(|r| r.removed)
+            .map(|r| PathKey::new(&r.path))
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
         if let Some(o) = &mut self.outcome {
             o.results
                 .remove(|c| gone.iter().any(|g| c.key().is_same_or_under(g)));
@@ -544,6 +615,12 @@ impl Dups {
         if let Stage::Running(r) = &mut self.stage {
             r.close_blocked = true;
         }
+    }
+
+    /// A window opened from `to` has closed.
+    pub fn focus_back(&mut self, to: Opener) {
+        // A few frames: in the first one egui may still count the closed window as open.
+        self.return_focus = Some((to, 4));
     }
 
     pub fn close_summary(&mut self) {
@@ -602,10 +679,11 @@ impl Dups {
 
     fn open_confirm(&mut self, approval: DupApproval, reconfirm: bool) {
         self.stage = Stage::Confirm(Box::new(Confirm {
-            approval: Arc::new(approval),
             show_all: false,
             reconfirm,
             focused: false,
+            sums: Sums::of(approval.preview()),
+            approval: Arc::new(approval),
         }));
     }
 
@@ -626,7 +704,8 @@ impl Dups {
         // Elevated processes do not delete (the cleaner also refuses); said before creating the log.
         if blocked_by_elevation(backend.is_elevated(), dry, backend.is_demo()) {
             self.stage = Stage::Idle;
-            self.notice = Some(("confirm-elevated", 12.0));
+            self.notice = Some(("dup-elevated", 12.0));
+            self.focus_back(Opener::Send);
             return;
         }
         let progress = Progress::new();
@@ -674,10 +753,27 @@ impl Dups {
         );
         match result {
             Ok(report) => self.finish_execution(report),
-            Err(e) => {
-                self.stage = Stage::Idle;
-                self.notice = Some((refusal_key(&e), 12.0));
-            }
+            Err(e) => self.refused(&e),
+        }
+    }
+
+    fn refused(&mut self, e: &ExecError) {
+        self.stage = Stage::Idle;
+        self.notice = Some((refusal_key(e), 12.0));
+        self.focus_back(Opener::Send);
+    }
+
+    /// The thread that was sending died: what it did is not known, so the results are not to be trusted.
+    fn sending_died(&mut self, dry: bool) {
+        self.stage = Stage::Idle;
+        if dry {
+            self.notice = Some(("dup-dry-failed", 12.0));
+            self.focus_back(Opener::Send);
+        } else {
+            self.outcome = None;
+            self.page = Page::Setup;
+            self.basket_seen = None;
+            self.send_failed = true;
         }
     }
 
@@ -702,6 +798,9 @@ impl Dups {
 
     /// Collects what the threads finished and asks for repaints while they work.
     pub fn poll(&mut self, ctx: &egui::Context, backend: &Arc<dyn Backend>, basket: &Basket) {
+        self.return_focus = self
+            .return_focus
+            .and_then(|(to, frames)| (frames > 1).then(|| (to, frames - 1)));
         if let Some(s) = &self.search {
             match s.rx.try_recv() {
                 Ok(result) => {
@@ -725,32 +824,38 @@ impl Dups {
                     let (cancelled, reconfirm) = (cancel.load(Ordering::SeqCst), *reconfirm);
                     if cancelled {
                         self.stage = Stage::Idle;
+                        self.focus_back(Opener::Send);
                     } else {
                         self.open_confirm(approval, reconfirm);
                     }
                 }
-                Err(TryRecvError::Disconnected) => self.stage = Stage::Idle,
+                Err(TryRecvError::Disconnected) => {
+                    let cancelled = cancel.load(Ordering::SeqCst);
+                    self.stage = Stage::Idle;
+                    if !cancelled {
+                        self.notice = Some(("dup-approve-failed", 12.0));
+                    }
+                    self.focus_back(Opener::Send);
+                }
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(50)),
             },
-            Stage::Running(run) => match run.rx.try_recv() {
-                Ok(Ok(report)) => self.finish_execution(report),
-                Ok(Err(ExecError::LogRequired)) => {
-                    self.stage = Stage::Idle;
-                    self.notice = Some(("confirm-no-log", 12.0));
+            Stage::Running(run) => {
+                let dry = run.dry;
+                match run.rx.try_recv() {
+                    Ok(Ok(report)) => self.finish_execution(report),
+                    Ok(Err(e @ ExecError::NeedsReconfirm(_))) => {
+                        // What fits in the Recycle Bin changed: approve again and ask again.
+                        self.stage = Stage::Idle;
+                        self.notice = Some((refusal_key(&e), 8.0));
+                        self.start_approval(ctx, backend, basket, true);
+                    }
+                    Ok(Err(e)) => self.refused(&e),
+                    Err(TryRecvError::Disconnected) => self.sending_died(dry),
+                    Err(TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(80));
+                    }
                 }
-                Ok(Err(ExecError::Elevated)) => {
-                    self.stage = Stage::Idle;
-                    self.notice = Some(("confirm-elevated", 12.0));
-                }
-                Ok(Err(ExecError::NeedsReconfirm(_))) => {
-                    // What fits in the Recycle Bin changed: approve again and ask again.
-                    self.stage = Stage::Idle;
-                    self.notice = Some(("confirm-reconfirm", 8.0));
-                    self.start_approval(ctx, backend, basket, true);
-                }
-                Err(TryRecvError::Disconnected) => self.stage = Stage::Idle,
-                Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(80)),
-            },
+            }
             _ => {}
         }
     }

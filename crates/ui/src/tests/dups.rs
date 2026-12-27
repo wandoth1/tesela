@@ -25,13 +25,13 @@ fn wait(h: &mut Harness<'static, App>, done: impl Fn(&crate::explore::Explore) -
 }
 
 fn results<'a>(h: &'a Harness<'static, App>) -> &'a [Set] {
-    &explore(h)
+    explore(h)
         .dups
         .outcome
         .as_ref()
         .expect("results")
         .results
-        .sets
+        .sets()
 }
 
 fn name_of(path: &std::path::Path) -> String {
@@ -133,6 +133,8 @@ fn nothing_starts_ticked_and_the_last_copy_cannot_be_ticked() {
 #[test]
 fn the_rows_work_with_the_keyboard() {
     let mut h = harness(dup_opts(DupStart::Results));
+    // Nothing ticked, so that either copy can be.
+    click(&mut h, "Quitar selección");
     let (first, second) = (row_label(&h, 0, 0), row_label(&h, 0, 1));
     h.get_by_label_contains(&first).focus();
     h.run_steps(3);
@@ -211,6 +213,19 @@ fn confirm_cancel_send_and_back_to_the_results() {
     assert!(results(&h).iter().all(|s| s.copies.len() > 1));
     assert!(copies(&h) < before);
     assert_eq!(explore(&h).dups.selection(), (0, 0));
+    // The send button could not take the focus back (nothing ticked): it does not steal it later.
+    let left = results(&h);
+    let (s, i) = (0..left.len())
+        .flat_map(|s| (0..left[s].copies.len()).map(move |i| (s, i)))
+        .find(|&(s, i)| left[s].blocked(i).is_none())
+        .expect("a copy that can still be ticked");
+    let row = row_label(&h, s, i);
+    h.get_by_label_contains(&row).focus();
+    h.run_steps(3);
+    h.key_press(Key::Space);
+    h.run_steps(8);
+    assert_eq!(explore(&h).dups.selection().0, 1);
+    assert!(h.get_by_label_contains(&row).is_focused());
 }
 
 #[test]
@@ -235,8 +250,18 @@ fn closing_and_going_home_wait_for_a_sending_to_end() {
 #[test]
 fn a_copy_in_the_basket_says_so_and_cleaning_it_removes_it_from_the_results() {
     let mut h = harness(dup_opts(DupStart::Results));
+    // Two groups only: covering a copy moves its group down, and it has to stay in sight.
+    let two: Vec<std::path::PathBuf> = results(&h)[..2]
+        .iter()
+        .flat_map(|s| s.copies.iter().map(|c| c.path.clone()))
+        .collect();
+    let ex = h.state_mut().ui_mut().explore_mut().unwrap();
+    let outcome = ex.dups.outcome.as_mut().unwrap();
+    outcome.results.remove(|c| !two.contains(&c.path));
+    h.run_steps(4);
     let groups = results(&h).len();
     let path = results(&h)[0].copies[0].path.clone();
+    assert_eq!(results(&h)[0].copies.len(), 2);
     let label = row_label(&h, 0, 0);
     let backend = test_backend();
     {
@@ -290,6 +315,7 @@ fn a_search_shows_in_the_sidebar_and_can_be_cancelled() {
     h.state_mut().ui_mut().explore_mut().unwrap().dups.source =
         std::sync::Arc::new(crate::dups::source::DemoSource {
             delay: std::time::Duration::from_secs(3),
+            own: None,
         });
     click(&mut h, "Buscar duplicados");
     h.get_by_label("Buscando duplicados…");
@@ -386,4 +412,106 @@ fn the_confirmation_starts_on_cancel_in_the_smallest_window() {
         let r = b.rect();
         assert!(r.bottom() <= 600.0 && r.right() <= 960.0, "{r:?}");
     }
+}
+
+#[test]
+fn the_focus_goes_back_to_the_button_that_opened_a_window() {
+    let mut h = harness(dup_opts(DupStart::Results));
+    click(&mut h, "Conservar la de ruta más corta");
+    // The confirmation, closed with Esc and with its button.
+    for by_key in [true, false] {
+        click(&mut h, "Enviar a la Papelera…");
+        wait(&mut h, |e| matches!(e.dups.stage, Stage::Confirm(_)));
+        if by_key {
+            h.key_press(Key::Escape);
+        } else {
+            h.get_by_label("Cancelar").click();
+        }
+        h.run_steps(8);
+        assert!(
+            h.get_by_label("Enviar a la Papelera…").is_focused(),
+            "by key: {by_key}"
+        );
+    }
+    // Esc cancels the check before the confirmation too.
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    h.state_mut().ui_mut().explore_mut().unwrap().dups.stage = Stage::Approving {
+        rx,
+        cancel: cancel.clone(),
+        reconfirm: false,
+    };
+    h.run_steps(4);
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
+    drop(tx);
+    h.run_steps(8);
+    assert!(h.get_by_label("Enviar a la Papelera…").is_focused());
+    // The detail of what was left out.
+    h.get_by_label_contains("Fuera de la búsqueda").click();
+    h.run_steps(4);
+    h.get_by_label("Lo que se dejó fuera");
+    h.key_press(Key::Escape);
+    h.run_steps(8);
+    assert!(!explore(&h).dups.left_out_open);
+    assert!(h.get_by_label_contains("Fuera de la búsqueda").is_focused());
+}
+
+#[test]
+fn the_confirmation_scrolls_with_the_keyboard_and_draws_only_what_shows() {
+    let mut o = dup_opts(DupStart::Confirm);
+    o.settings.language = LangPref::Es;
+    let mut h = harness_sized(o, vec2(960.0, 600.0));
+    h.run_steps(8);
+    let Stage::Confirm(c) = &explore(&h).dups.stage else {
+        panic!("no confirmation");
+    };
+    let items = &c.approval.preview().items;
+    assert!(items.len() > 20, "a long list: {}", items.len());
+    let last = items[*c.sums.order.last().unwrap()]
+        .path
+        .display()
+        .to_string();
+    click(&mut h, "Ver la lista completa");
+    assert!(h.query_by_label_contains(&last).is_none(), "not drawn");
+    h.get_by_label("Cancelar").focus();
+    h.run_steps(3);
+    h.key_press(Key::End);
+    h.run_steps(8);
+    let row = h.get_by_label_contains(&last).rect();
+    assert!(row.bottom() <= 600.0, "{row:?}");
+    h.key_press(Key::Home);
+    h.run_steps(8);
+    assert!(h.query_by_label_contains(&last).is_none());
+    h.key_press(Key::PageDown);
+    h.run_steps(4);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(4);
+    assert!(
+        h.get_by_label("Cancelar").is_focused(),
+        "the arrows scroll, they do not move the focus"
+    );
+}
+
+#[test]
+fn thousands_of_groups_are_not_worked_out_again_on_every_frame() {
+    use crate::dups::select::{Results, tests::group};
+    let mut h = harness(dup_opts(DupStart::Results));
+    let groups: Vec<_> = (0..3000)
+        .map(|_| group(&[("p", 1, 1, 1), ("q", 1, 1, 1)]))
+        .collect();
+    let ex = h.state_mut().ui_mut().explore_mut().unwrap();
+    ex.dups.outcome.as_mut().unwrap().results = Results::new(&groups);
+    let computed = |h: &Harness<'static, App>| {
+        let o = explore(h).dups.outcome.as_ref().unwrap();
+        o.results.computed.get()
+    };
+    h.run_steps(30);
+    // Once when the groups were ordered into this list, and never again while nothing changes.
+    assert_eq!(computed(&h), 1);
+    click(&mut h, "Conservar la de ruta más corta");
+    h.run_steps(30);
+    assert_eq!(computed(&h), 2);
+    assert_eq!(explore(&h).dups.selection().0, 3000);
 }

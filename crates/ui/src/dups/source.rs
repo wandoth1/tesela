@@ -1,5 +1,5 @@
 //! Where the duplicates screen gets its results: the real engine (`tesela-dupes`) or, for `--demo`, a simulation that
-//! only reads the tree in memory. Also what a search must never look at.
+//! only reads the tree in memory. Also what a search must never look at, and why.
 
 use crate::platform;
 use std::collections::{BTreeMap, HashSet};
@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
-use tesela_cleaner::paths::PathKey;
-use tesela_cleaner::{Protection, Verdict};
+use tesela_cleaner::paths::{PathKey, canonical_path};
+use tesela_cleaner::{Protection, Verdict, volume};
 use tesela_dupes::{
     FileEntry, FileIdentity, FindError, Group, Options, Phase, Report, RootRejection, SkipReason,
 };
@@ -117,6 +117,9 @@ pub(crate) trait DupSource: Send + Sync {
         cancel: &AtomicBool,
     ) -> Result<Option<Found>, FindError>;
 
+    /// Where the scan of `scan_root` really is, to judge what to leave out.
+    fn ground(&self, scan_root: &Path) -> Ground;
+
     /// Calendar date (year, month, day) of `unix` seconds.
     fn date(&self, unix: i64) -> (i64, u32, u32);
 }
@@ -129,32 +132,151 @@ const SYSTEM_NAMES: [&str; 4] = [
     "swapfile.sys",
 ];
 
+/// Folders that hold Windows or programs when they are at the root of a volume. Protection only knows the ones of the
+/// system drive; these are left out on every drive.
+const PROGRAM_FOLDERS: [&str; 8] = [
+    "windows",
+    "program files",
+    "program files (x86)",
+    "program files (arm)",
+    "programdata",
+    "windowsapps",
+    "xboxgames",
+    "steamlibrary",
+];
+
+/// The games of a Steam library, wherever it is.
+const STEAM_APPS: &str = "steamapps";
+
+/// Where a scan really is: its tree may have been reached through a link or a substituted drive, or start at a folder.
+#[derive(Clone, Debug)]
+pub(crate) struct Ground {
+    /// Real path of the scan root.
+    pub root: PathKey,
+    /// Root of the volume that holds it, when known: a volume mounted in a folder has no drive letter to tell it by.
+    pub volume: Option<PathKey>,
+    /// The folder Tesela runs from.
+    pub own: Option<PathKey>,
+}
+
+impl Ground {
+    /// Nothing but the path itself.
+    pub fn of_path(scan_root: &Path) -> Ground {
+        Ground {
+            root: PathKey::new(scan_root),
+            volume: None,
+            own: None,
+        }
+    }
+
+    /// Real path of node `id` of `tree`.
+    fn key(&self, tree: &Tree, id: NodeId) -> PathKey {
+        let mut names = Vec::new();
+        let mut at = id;
+        while let Some(up) = tree.parent(at) {
+            names.push(tree.name_lossy(at));
+            at = up;
+        }
+        names
+            .iter()
+            .rev()
+            .fold(self.root.clone(), |key, name| key.join(name))
+    }
+}
+
+/// Why a search does not look in a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Denial {
+    /// It is the folder Tesela runs from.
+    OwnFolder,
+    /// It is inside the folder Tesela runs from.
+    InOwnFolder,
+    AppData,
+    /// A known folder of Windows or of programs, on any drive.
+    Programs,
+    /// Anything else that protection denies.
+    Protected,
+}
+
+impl Denial {
+    /// Catalog identifier of the reason.
+    pub fn key(self) -> &'static str {
+        match self {
+            Denial::OwnFolder => "dup-denied-own",
+            Denial::InOwnFolder => "dup-denied-own-inside",
+            Denial::AppData => "dup-denied-appdata",
+            Denial::Programs => "dup-denied-programs",
+            Denial::Protected => "dup-denied-protected",
+        }
+    }
+}
+
 fn denied(protection: &Protection, key: &PathKey) -> bool {
     protection.target_verdict(key) == Verdict::Denied
 }
 
-/// Is `id` off limits for a search: inside `AppData`, or under something protection denies completely?
-///
-/// Folders that cannot be deleted themselves but whose contents can (known folders, the profile, `Users`) are not.
-pub(crate) fn is_off_limits(tree: &Tree, id: NodeId, protection: &Protection) -> bool {
-    let key = PathKey::new(&tree.path(id));
-    // Exemptions under a denied folder (what cleaning may reach in `Windows\\Temp`) stay off limits here.
-    key.as_str().split('\\').any(|c| c == "appdata")
-        || std::iter::once(key.clone())
-            .chain(key.ancestors())
-            .any(|k| denied(protection, &k))
+/// Is the folder at `key` itself one of programs (see [`PROGRAM_FOLDERS`] and [`STEAM_APPS`])?
+fn is_program_folder(key: &PathKey, volume: Option<&PathKey>) -> bool {
+    let name = key.file_name();
+    name == STEAM_APPS
+        || (PROGRAM_FOLDERS.contains(&name)
+            && key
+                .parent()
+                .is_some_and(|p| p.is_drive_root() || volume == Some(&p)))
 }
 
-/// The topmost nodes that are off limits (see [`is_off_limits`]): the engine skips each with everything below it.
-pub(crate) fn off_limits(view: View<'_>, protection: &Protection) -> HashSet<NodeId> {
+/// Why `id` is off limits for a search, if it is: it is inside `AppData`, a folder of programs or something protection
+/// denies completely.
+///
+/// Folders that cannot be deleted themselves but whose contents can (known folders, the profile, `Users`) are not.
+pub(crate) fn denial(
+    tree: &Tree,
+    id: NodeId,
+    protection: &Protection,
+    ground: &Ground,
+) -> Option<Denial> {
+    let key = ground.key(tree, id);
+    let chain: Vec<PathKey> = std::iter::once(key.clone())
+        .chain(key.ancestors())
+        .collect();
+    // Exemptions under a denied folder (what cleaning may reach in `Windows\\Temp`) stay off limits here.
+    let protected = chain.iter().any(|k| denied(protection, k));
+    let appdata = key.as_str().split('\\').any(|c| c == "appdata");
+    let programs = chain
+        .iter()
+        .any(|k| is_program_folder(k, ground.volume.as_ref()));
+    if !(protected || appdata || programs) {
+        return None;
+    }
+    // Tesela's folder is denied by protection: said by its name, which is the reason the user can act on.
+    Some(match &ground.own {
+        Some(own) if protected && key == *own => Denial::OwnFolder,
+        Some(own) if protected && key.is_same_or_under(own) => Denial::InOwnFolder,
+        _ if appdata => Denial::AppData,
+        _ if programs => Denial::Programs,
+        _ => Denial::Protected,
+    })
+}
+
+/// The topmost nodes that are off limits (see [`denial`]): the engine skips each with everything below it. Stops,
+/// with what it has, when `cancel` is set.
+pub(crate) fn off_limits(
+    view: View<'_>,
+    protection: &Protection,
+    ground: &Ground,
+    cancel: &AtomicBool,
+) -> HashSet<NodeId> {
     let tree = view.tree();
     let mut out = HashSet::new();
-    if is_off_limits(tree, tree.root(), protection) {
+    if denial(tree, tree.root(), protection, ground).is_some() {
         out.insert(tree.root());
         return out;
     }
-    let mut stack = vec![(tree.root(), PathKey::new(&tree.path(tree.root())))];
+    let mut stack = vec![(tree.root(), ground.root.clone())];
     while let Some((id, key)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         for child in view.kids(id).iter() {
             let is_dir = tree.node(child).is_dir();
             let name = tree.name_lossy(child);
@@ -166,7 +288,10 @@ pub(crate) fn off_limits(view: View<'_>, protection: &Protection) -> HashSet<Nod
                 continue;
             }
             let child_key = key.join(&name);
-            if (is_dir && name.eq_ignore_ascii_case("appdata")) || denied(protection, &child_key) {
+            let folder = is_dir
+                && (name.eq_ignore_ascii_case("appdata")
+                    || is_program_folder(&child_key, ground.volume.as_ref()));
+            if folder || denied(protection, &child_key) {
                 out.insert(child);
             } else if is_dir {
                 stack.push((child, child_key));
@@ -216,8 +341,26 @@ impl DupSource for SystemSource {
         } else {
             tesela_dupes::default_threads()
         };
-        let excluded = off_limits(view, protection);
+        let ground = self.ground(&view.tree().path(view.tree().root()));
+        let excluded = off_limits(view, protection, &ground, cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         read_and_compare(view, excluded, threads, request, progress, cancel)
+    }
+
+    fn ground(&self, scan_root: &Path) -> Ground {
+        let real = canonical_path(scan_root).unwrap_or_else(|_| scan_root.to_path_buf());
+        // As the backend does to deny it.
+        let own = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .and_then(|d| canonical_path(&d).ok());
+        Ground {
+            root: PathKey::new(&real),
+            volume: volume::volume_root(&real).map(|v| PathKey::new(&v)),
+            own: own.map(|d| PathKey::new(&d)),
+        }
     }
 
     fn date(&self, unix: i64) -> (i64, u32, u32) {
@@ -249,6 +392,8 @@ fn read_and_compare(
 pub(crate) struct DemoSource {
     /// How long a search pretends to take (0 in tests).
     pub delay: Duration,
+    /// The folder Tesela pretends to run from (tests).
+    pub own: Option<PathBuf>,
 }
 
 /// Volume and file number of a node of the demo tree (the demo backend uses the same).
@@ -265,9 +410,16 @@ fn demo_project(tree: &Tree, id: NodeId) -> bool {
 }
 
 impl DemoSource {
-    fn collect(&self, view: View<'_>, protection: &Protection, request: &Request) -> Found {
+    fn collect(
+        &self,
+        view: View<'_>,
+        protection: &Protection,
+        request: &Request,
+        cancel: &AtomicBool,
+    ) -> Found {
         let tree = view.tree();
-        let excluded = off_limits(view, protection);
+        let ground = self.ground(&tree.path(tree.root()));
+        let excluded = off_limits(view, protection, &ground, cancel);
         let mut found = Found::default();
         let mut seen = vec![false; tree.len()];
         let mut buckets: BTreeMap<(u64, String), Vec<NodeId>> = BTreeMap::new();
@@ -379,7 +531,7 @@ impl DupSource for DemoSource {
         cancel: &AtomicBool,
     ) -> Result<Option<Found>, FindError> {
         progress.simulated.store(1, Ordering::Relaxed);
-        let found = self.collect(view, protection, request);
+        let found = self.collect(view, protection, request, cancel);
         let files: u64 = found.groups.iter().map(|g| g.files.len() as u64).sum();
         let bytes: u64 = found
             .groups
@@ -415,6 +567,13 @@ impl DupSource for DemoSource {
             }
         }
         Ok((!cancel.load(Ordering::Relaxed)).then_some(found))
+    }
+
+    fn ground(&self, scan_root: &Path) -> Ground {
+        Ground {
+            own: self.own.as_deref().map(PathKey::new),
+            ..Ground::of_path(scan_root)
+        }
     }
 
     fn date(&self, unix: i64) -> (i64, u32, u32) {
@@ -490,7 +649,9 @@ mod tests {
     fn what_protection_denies_and_appdata_are_off_limits_but_not_the_users_folders() {
         let t = demo::tree(Variant::Complete);
         let p = protection();
-        let set = off_limits(View::new(&t, None), &p);
+        let set = judged(&t, &p, None);
+        let ground = Ground::of_path(&t.path(t.root()));
+        let is_off_limits = |id| denial(&t, id, &p, &ground).is_some();
         let me = format!("Users\\{}", demo::USER);
         for rel in [
             "Windows".to_string(),
@@ -500,7 +661,7 @@ mod tests {
         ] {
             let id = at(&t, &rel);
             assert!(set.contains(&id), "{rel}");
-            assert!(is_off_limits(&t, id, &p), "{rel}");
+            assert!(is_off_limits(id), "{rel}");
         }
         // Untouchable as deletion targets, but their contents can be searched.
         for rel in [
@@ -515,7 +676,7 @@ mod tests {
         ] {
             let id = at(&t, &rel);
             assert!(!set.contains(&id), "{rel}");
-            assert!(!is_off_limits(&t, id, &p), "{rel}");
+            assert!(!is_off_limits(id), "{rel}");
         }
         assert!(!set.contains(&t.root()));
         // Only the topmost nodes are kept: what is below goes with them.
@@ -535,7 +696,7 @@ mod tests {
                 chain = t.parent(a);
             }
             if t.node(id).is_dir() && t.node(id).flags & flags::SYSTEM_INFO == 0 {
-                assert_eq!(covered, is_off_limits(&t, id, &p), "{}", t.path_lossy(id));
+                assert_eq!(covered, is_off_limits(id), "{}", t.path_lossy(id));
             }
         }
     }
@@ -549,16 +710,137 @@ mod tests {
         });
         for root in ["C:\\Windows\\Temp", "C:\\Data\\AppData\\Local"] {
             let tree = tree_of(root);
-            let set = off_limits(View::new(&tree, None), &p);
+            let set = judged(&tree, &p, None);
             assert!(set.contains(&tree.root()), "{root}");
         }
         // A `$Recycle.Bin` at the drive root, whatever the lists say.
         let tree = tree_of("C:\\");
-        let set = off_limits(View::new(&tree, None), &p);
+        let set = judged(&tree, &p, None);
         let bin = tree.child_by_name(0, b"$Recycle.Bin").unwrap();
         let own = tree.child_by_name(0, b"Data").unwrap();
         let page = tree.child_by_name(0, b"pagefile.sys").unwrap();
         assert!(set.contains(&bin) && set.contains(&page) && !set.contains(&own));
+    }
+
+    fn judged(tree: &Tree, p: &Protection, volume: Option<&str>) -> HashSet<NodeId> {
+        let ground = Ground {
+            volume: volume.map(|v| PathKey::new(Path::new(v))),
+            ..Ground::of_path(&tree.path(tree.root()))
+        };
+        off_limits(View::new(tree, None), p, &ground, &AtomicBool::new(false))
+    }
+
+    /// The names left out of a tree at `root` that holds `dirs`, with nothing protected.
+    fn left_out(root: &str, volume: Option<&str>, dirs: &[&str]) -> Vec<String> {
+        let tree = demo::tree_at(root, dirs, &[]);
+        let p = Protection::new(&Default::default());
+        let mut names: Vec<String> = judged(&tree, &p, volume)
+            .into_iter()
+            .map(|id| tree.name_lossy(id).into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn program_folders_are_left_out_whatever_protection_knows() {
+        let all = [
+            "Windows",
+            "PROGRAM FILES",
+            "Program Files (x86)",
+            "Program Files (Arm)",
+            "ProgramData",
+            "WindowsApps",
+            "XboxGames",
+            "SteamLibrary",
+            "SteamApps",
+            "Fotos",
+            "Windows 11 ISOs",
+        ];
+        let mut expected: Vec<&str> = all[..9].to_vec();
+        expected.sort_unstable();
+        assert_eq!(left_out("C:\\", None, &all), expected);
+        // Deeper than a volume root, only `steamapps` is: a folder called `Windows` there may hold anything.
+        assert_eq!(left_out("C:\\Copias", None, &all), ["SteamApps"]);
+        // A volume mounted in a folder has its own root.
+        assert_eq!(
+            left_out("C:\\discos\\dos", Some("C:\\discos\\dos\\"), &all),
+            expected
+        );
+        // A scan that starts at or inside one of them is left out whole.
+        for root in [
+            "C:\\Program Files",
+            "C:\\SteamLibrary\\mods",
+            "C:\\Juegos\\steamapps\\common",
+        ] {
+            let tree = demo::tree_at(root, &["Data"], &[]);
+            let p = Protection::new(&Default::default());
+            assert!(judged(&tree, &p, None).contains(&tree.root()), "{root}");
+        }
+    }
+
+    #[test]
+    fn the_reason_of_a_denial_is_the_true_one() {
+        use tesela_cleaner::protect::ProtectionRoots;
+        let own = "C:\\Data\\Descargas";
+        let p = Protection::new(&ProtectionRoots {
+            denied: vec![PathBuf::from(own), PathBuf::from("C:\\Data\\Public")],
+            ..ProtectionRoots::default()
+        });
+        let tree = demo::tree_at(
+            "C:\\Data",
+            &["Descargas", "Public", "AppData", "SteamApps", "Mias"],
+            &[],
+        );
+        let ground = Ground {
+            own: Some(PathKey::new(Path::new(own))),
+            ..Ground::of_path(&tree.path(tree.root()))
+        };
+        let why = |name: &str| {
+            let id = tree.child_by_name(0, name.as_bytes()).unwrap();
+            denial(&tree, id, &p, &ground)
+        };
+        assert_eq!(why("Descargas"), Some(Denial::OwnFolder));
+        assert_eq!(why("Public"), Some(Denial::Protected));
+        assert_eq!(why("AppData"), Some(Denial::AppData));
+        assert_eq!(why("SteamApps"), Some(Denial::Programs));
+        assert_eq!(why("Mias"), None);
+        let inside = demo::tree_at(own, &["sub"], &[]);
+        let ground = Ground {
+            root: PathKey::new(Path::new(own)),
+            ..ground.clone()
+        };
+        let sub = inside.child_by_name(0, b"sub").unwrap();
+        assert_eq!(denial(&inside, sub, &p, &ground), Some(Denial::InOwnFolder));
+    }
+
+    /// A scan reached through a link or a substituted drive is judged by where it really is.
+    #[test]
+    fn the_real_path_of_the_scan_root_is_what_counts() {
+        let tree = demo::tree_at("C:\\Link", &["Local", "Data"], &[]);
+        let p = Protection::new(&Default::default());
+        let ground = Ground::of_path(Path::new("C:\\Users\\<user>\\AppData"));
+        let set = off_limits(View::new(&tree, None), &p, &ground, &AtomicBool::new(false));
+        assert!(set.contains(&tree.root()));
+    }
+
+    #[test]
+    fn a_cancelled_walk_stops() {
+        let tree = demo::tree_at("C:\\", &["Windows"], &[]);
+        let p = Protection::new(&Default::default());
+        let ground = Ground::of_path(&tree.path(tree.root()));
+        let cancelled = AtomicBool::new(true);
+        assert!(off_limits(View::new(&tree, None), &p, &ground, &cancelled).is_empty());
+    }
+
+    #[test]
+    fn the_system_ground_is_the_real_path_and_its_volume() {
+        let dir = crate::testdir::TestDir::new();
+        let ground = SystemSource.ground(dir.path());
+        assert!(ground.root.is_drive_path());
+        let volume = ground.volume.expect("a volume");
+        assert!(ground.root.is_same_or_under(&volume));
+        assert!(ground.own.is_some(), "the folder of the test binary");
     }
 
     fn tree_of(root: &str) -> Tree {
@@ -571,6 +853,7 @@ mod tests {
         let p = protection();
         let src = DemoSource {
             delay: Duration::ZERO,
+            own: None,
         };
         let me = format!("Users\\{}", demo::USER);
         let roots = vec![

@@ -4,8 +4,10 @@
 //! copy, at least one copy stays: not ticked and not covered by the basket (a kept copy only protects the copies on its
 //! own volume). Copies with other hard links are never ticked, but they do stay.
 
+use std::cell::OnceCell;
+use std::cmp::Reverse;
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tesela_cleaner::duplicates::{DupCopy, DupGroup};
 use tesela_cleaner::paths::PathKey;
 use tesela_cleaner::sys::FileIdentity;
@@ -38,6 +40,11 @@ impl FileCopy {
 
     fn volume(&self) -> u64 {
         self.identity.volume_serial
+    }
+
+    /// Its date is not known.
+    pub fn undated(&self) -> bool {
+        self.modified <= UNIX_EPOCH
     }
 
     /// Stays on the disk whatever happens here: it can protect the others.
@@ -73,7 +80,8 @@ pub(crate) enum Blocked {
     LastCopy,
 }
 
-/// Which copy a helper keeps. Ties go to the first path.
+/// Which copy a helper keeps. With equal dates, the shortest path and then the first path; a copy with no date never
+/// wins over one that has it, neither as the oldest nor as the newest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Keep {
     Oldest,
@@ -131,14 +139,14 @@ impl Set {
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| c.volume() == volume && !c.in_basket);
+            let len = |c: &FileCopy| c.key.as_str().chars().count();
             let chosen = match how {
-                Keep::Oldest => candidates.min_by_key(|(_, c)| (c.modified, &c.key)),
-                Keep::Newest => {
-                    candidates.min_by_key(|(_, c)| (std::cmp::Reverse(c.modified), &c.key))
+                Keep::Oldest => {
+                    candidates.min_by_key(|(_, c)| (c.undated(), c.modified, len(c), &c.key))
                 }
-                Keep::ShortestPath => {
-                    candidates.min_by_key(|(_, c)| (c.key.as_str().chars().count(), &c.key))
-                }
+                Keep::Newest => candidates
+                    .min_by_key(|(_, c)| (c.undated(), Reverse(c.modified), len(c), &c.key)),
+                Keep::ShortestPath => candidates.min_by_key(|(_, c)| (len(c), &c.key)),
             };
             let chosen = chosen.map(|(i, _)| i);
             for (i, c) in self.copies.iter_mut().enumerate() {
@@ -155,17 +163,26 @@ impl Set {
         }
     }
 
-    /// The most bytes on disk that can go while one copy (per volume) stays. A copy with other hard links counts as 0,
-    /// and it can be the one that stays.
+    /// The most bytes on disk that can be ticked while one copy (per volume) stays. A copy the basket covers neither
+    /// counts nor stays. A copy with other hard links counts as 0, and it can be the one that stays.
     pub fn recoverable(&self) -> u64 {
+        self.most(|c| c.linked)
+    }
+
+    /// [`Set::recoverable`], taking `linked` as the copies that cannot go.
+    fn most(&self, linked: impl Fn(&FileCopy) -> bool) -> u64 {
         self.volumes()
             .into_iter()
             .map(|volume| {
-                let on = || self.copies.iter().filter(move |c| c.volume() == volume);
+                let on = || {
+                    self.copies
+                        .iter()
+                        .filter(move |c| c.volume() == volume && !c.in_basket)
+                };
                 let total = on()
-                    .filter(|c| !c.linked)
+                    .filter(|c| !linked(c))
                     .fold(0u64, |a, c| a.saturating_add(c.alloc));
-                if on().any(|c| c.linked) {
+                if on().any(&linked) {
                     total
                 } else {
                     total.saturating_sub(on().map(|c| c.alloc).min().unwrap_or(0))
@@ -176,7 +193,7 @@ impl Set {
 
     /// Nothing can be recovered only because of hard links.
     pub fn nothing_because_of_links(&self) -> bool {
-        self.recoverable() == 0 && self.copies.iter().any(|c| c.linked)
+        self.recoverable() == 0 && self.most(|_| false) > 0
     }
 
     /// Drops ticks that the rules no longer allow. A volume left without a copy that stays loses all its ticks: choosing
@@ -226,7 +243,35 @@ impl Set {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Results {
     /// Ordered by recoverable bytes, largest first.
-    pub sets: Vec<Set>,
+    sets: Vec<Set>,
+    /// What is worked out from all of `sets`: emptied by every change, filled when asked.
+    figures: OnceCell<Figures>,
+    /// How many times it was filled.
+    #[cfg(test)]
+    pub computed: std::cell::Cell<u32>,
+}
+
+/// What the screen needs from all the groups on every frame.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Figures {
+    /// The sum of [`Set::recoverable`].
+    pub recoverable: u64,
+    /// Some group is on a volume that can share clusters.
+    pub may_share: bool,
+    /// Ticked copies and their bytes on disk.
+    pub ticked: (usize, u64),
+    /// The rows of the list: a group (`None`) or, while it is open, one of its copies. By position.
+    pub rows: Vec<(usize, Option<usize>)>,
+}
+
+fn order(sets: &mut [Set]) {
+    sets.sort_by_cached_key(|s| {
+        (
+            Reverse(s.recoverable()),
+            Reverse(s.size),
+            s.copies[0].key.clone(),
+        )
+    });
 }
 
 impl Results {
@@ -265,62 +310,93 @@ impl Results {
             })
             .filter(|s| s.copies.len() > 1)
             .collect();
-        sets.sort_by_cached_key(|s| {
-            (
-                std::cmp::Reverse(s.recoverable()),
-                std::cmp::Reverse(s.size),
-                s.copies[0].key.clone(),
-            )
-        });
-        Results { sets }
+        order(&mut sets);
+        Results {
+            sets,
+            ..Results::default()
+        }
+    }
+
+    pub fn sets(&self) -> &[Set] {
+        &self.sets
+    }
+
+    /// Group at position `i`, to change it.
+    pub fn set_mut(&mut self, i: usize) -> &mut Set {
+        self.figures = OnceCell::new();
+        &mut self.sets[i]
+    }
+
+    /// The group with identifier `id`, to change it.
+    pub fn by_id_mut(&mut self, id: u32) -> Option<&mut Set> {
+        let i = self.sets.iter().position(|s| s.id == id)?;
+        Some(self.set_mut(i))
+    }
+
+    /// Worked out once after each change.
+    pub fn figures(&self) -> &Figures {
+        self.figures.get_or_init(|| {
+            #[cfg(test)]
+            self.computed.set(self.computed.get() + 1);
+            let mut f = Figures::default();
+            for (s, set) in self.sets.iter().enumerate() {
+                f.recoverable = f.recoverable.saturating_add(set.recoverable());
+                f.may_share |= set.may_share;
+                for c in set.copies.iter().filter(|c| c.ticked) {
+                    f.ticked.0 += 1;
+                    f.ticked.1 = f.ticked.1.saturating_add(c.alloc);
+                }
+                f.rows.push((s, None));
+                if set.open {
+                    f.rows.extend((0..set.copies.len()).map(|c| (s, Some(c))));
+                }
+            }
+            f
+        })
     }
 
     pub fn recoverable(&self) -> u64 {
-        self.sets
-            .iter()
-            .fold(0u64, |a, s| a.saturating_add(s.recoverable()))
+        self.figures().recoverable
     }
 
     pub fn may_share(&self) -> bool {
-        self.sets.iter().any(|s| s.may_share)
-    }
-
-    fn ticked(&self) -> impl Iterator<Item = &FileCopy> {
-        self.sets
-            .iter()
-            .flat_map(|s| &s.copies)
-            .filter(|c| c.ticked)
+        self.figures().may_share
     }
 
     /// Ticked copies and their bytes on disk.
     pub fn selection(&self) -> (usize, u64) {
-        self.ticked().fold((0, 0), |(n, b), c| (n + 1, b + c.alloc))
+        self.figures().ticked
     }
 
     pub fn keep_all(&mut self, how: Keep) {
+        self.figures = OnceCell::new();
         for s in &mut self.sets {
             s.keep(how);
         }
     }
 
     pub fn clear(&mut self) {
+        self.figures = OnceCell::new();
         for s in &mut self.sets {
             s.clear();
         }
     }
 
-    /// Marks the copies the basket covers, and drops the ticks that no longer hold.
+    /// Marks the copies the basket covers, drops the ticks that no longer hold and orders the groups again.
     pub fn apply_basket(&mut self, covered: impl Fn(&FileCopy) -> bool) {
+        self.figures = OnceCell::new();
         for s in &mut self.sets {
             for c in &mut s.copies {
                 c.in_basket = covered(c);
             }
             s.enforce();
         }
+        order(&mut self.sets);
     }
 
     /// Removes the copies that `gone` names, and then the groups left with a single copy.
     pub fn remove(&mut self, gone: impl Fn(&FileCopy) -> bool) {
+        self.figures = OnceCell::new();
         for s in &mut self.sets {
             s.copies.retain(|c| !gone(c));
         }
@@ -328,6 +404,7 @@ impl Results {
         for s in &mut self.sets {
             s.enforce();
         }
+        order(&mut self.sets);
     }
 
     /// The deletion request: one entry per group with something ticked.
@@ -358,7 +435,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn group(files: &[(&str, u64, u32, u64)]) -> Group {
+    pub(crate) fn group(files: &[(&str, u64, u32, u64)]) -> Group {
         Group {
             size: 100,
             hash: [7; 32],
@@ -394,7 +471,7 @@ pub(crate) mod tests {
         let mut r = one(&THREE);
         assert_eq!(r.selection(), (0, 0));
         assert!(r.request().is_empty());
-        let s = &mut r.sets[0];
+        let s = r.set_mut(0);
         assert!((0..3).all(|i| s.blocked(i).is_none()));
         assert!(s.toggle(0));
         assert!(s.toggle(1));
@@ -413,24 +490,24 @@ pub(crate) mod tests {
     #[test]
     fn a_single_copy_on_its_volume_is_the_last_one() {
         let r = one(&[("a", 1, 1, 1), ("b", 1, 1, 1), ("c", 1, 1, 2)]);
-        let s = &r.sets[0];
+        let s = &r.sets()[0];
         assert_eq!(s.blocked(2), Some(Blocked::LastCopy));
         assert!(s.blocked(0).is_none());
         let mut r = r.clone();
         r.keep_all(Keep::Oldest);
-        assert_eq!(ticked(&r.sets[0]), ["b"]);
+        assert_eq!(ticked(&r.sets()[0]), ["b"]);
     }
 
     #[test]
     fn the_helpers_keep_one_copy_and_break_ties_by_path() {
         let mut r = one(&THREE);
         r.keep_all(Keep::Oldest);
-        assert_eq!(ticked(&r.sets[0]), ["a.bin", "b.bin"]);
+        assert_eq!(ticked(&r.sets()[0]), ["a.bin", "b.bin"]);
         r.keep_all(Keep::Newest);
-        assert_eq!(ticked(&r.sets[0]), ["b.bin", "long-name.bin"]);
+        assert_eq!(ticked(&r.sets()[0]), ["b.bin", "long-name.bin"]);
         r.keep_all(Keep::ShortestPath);
         // `a.bin` and `b.bin` are equally long: the first path stays.
-        assert_eq!(ticked(&r.sets[0]), ["b.bin", "long-name.bin"]);
+        assert_eq!(ticked(&r.sets()[0]), ["b.bin", "long-name.bin"]);
         r.clear();
         assert_eq!(r.selection(), (0, 0));
 
@@ -442,15 +519,107 @@ pub(crate) mod tests {
             for how in [Keep::Oldest, Keep::Newest] {
                 let mut r = one(&files);
                 r.keep_all(how);
-                assert_eq!(ticked(&r.sets[0]), ["m", "z"], "{how:?}");
+                assert_eq!(ticked(&r.sets()[0]), ["m", "z"], "{how:?}");
             }
         }
+    }
+
+    /// Copies of an Explorer copy keep the date, so ties are the normal case.
+    #[test]
+    fn with_equal_dates_the_shortest_path_stays_and_an_undated_copy_never_wins() {
+        for files in [
+            [
+                ("aaa (1).bin", 5, 1, 1),
+                ("b.bin", 5, 1, 1),
+                ("cc.bin", 5, 1, 1),
+            ],
+            [
+                ("cc.bin", 5, 1, 1),
+                ("aaa (1).bin", 5, 1, 1),
+                ("b.bin", 5, 1, 1),
+            ],
+        ] {
+            for how in Keep::ALL {
+                let mut r = one(&files);
+                r.keep_all(how);
+                assert_eq!(ticked(&r.sets()[0]), ["aaa (1).bin", "cc.bin"], "{how:?}");
+            }
+        }
+        // Undated (0): the shortest path of all, and still not kept by date.
+        let files = [
+            ("a", 0, 1, 1),
+            ("older.bin", 10, 1, 1),
+            ("newer.bin", 20, 1, 1),
+        ];
+        let mut r = one(&files);
+        r.keep_all(Keep::Oldest);
+        assert_eq!(ticked(&r.sets()[0]), ["a", "newer.bin"]);
+        r.keep_all(Keep::Newest);
+        assert_eq!(ticked(&r.sets()[0]), ["a", "older.bin"]);
+        // All undated: the shortest path.
+        let mut r = one(&[("long.bin", 0, 1, 1), ("s", 0, 1, 1)]);
+        r.keep_all(Keep::Newest);
+        assert_eq!(ticked(&r.sets()[0]), ["long.bin"]);
+    }
+
+    #[test]
+    fn the_figure_counts_only_what_can_be_ticked_now() {
+        let mut r = one(&THREE);
+        assert_eq!(r.recoverable(), 200);
+        r.apply_basket(|c| c.path.ends_with("a.bin"));
+        assert_eq!(r.recoverable(), 100, "one of the two left has to stay");
+        r.apply_basket(|c| !c.path.ends_with("b.bin"));
+        assert_eq!(r.recoverable(), 0);
+        assert!(!r.sets()[0].nothing_because_of_links());
+        r.apply_basket(|_| true);
+        assert_eq!(r.recoverable(), 0);
+        // With a linked name that stays, the others can all go; in the basket, it does not stay.
+        let mut r = one(&[("a", 1, 2, 1), ("b", 2, 1, 1), ("c", 3, 1, 1)]);
+        assert_eq!(r.recoverable(), 200);
+        r.apply_basket(|c| c.path.ends_with("a"));
+        assert_eq!(r.recoverable(), 100);
+    }
+
+    #[test]
+    fn groups_are_ordered_again_when_the_basket_changes_their_figure() {
+        let pair = group(&[("p", 1, 1, 1), ("q", 1, 1, 1)]);
+        let mut r = Results::new(&[pair, group(&THREE)]);
+        let first = r.sets()[0].id;
+        r.apply_basket(|c| c.path.ends_with("a.bin") || c.path.ends_with("b.bin"));
+        assert_ne!(r.sets()[0].id, first);
+        assert_eq!(r.recoverable(), 100);
+    }
+
+    #[test]
+    fn thousands_of_groups_are_worked_out_once_per_change() {
+        let groups: Vec<Group> = (0..3000)
+            .map(|_| group(&[("p", 1, 1, 1), ("q", 1, 1, 1)]))
+            .collect();
+        let mut r = Results::new(&groups);
+        for _ in 0..100 {
+            assert_eq!(r.selection(), (0, 0));
+            assert_eq!(r.recoverable(), 300_000);
+            assert_eq!(r.figures().rows.len(), 9000);
+        }
+        assert_eq!(r.computed.get(), 1);
+        r.set_mut(5).toggle(0);
+        for _ in 0..100 {
+            assert_eq!(r.selection(), (1, 100));
+        }
+        assert_eq!(r.computed.get(), 2);
+        r.set_mut(5).open = false;
+        assert_eq!(r.figures().rows.len(), 8998);
+        assert_eq!(r.computed.get(), 3);
+        r.apply_basket(|_| false);
+        r.figures();
+        r.figures();
+        assert_eq!(r.computed.get(), 4);
     }
 
     #[test]
     fn a_hard_linked_copy_is_never_ticked_but_it_stays() {
         let mut r = one(&[("a", 1, 2, 1), ("b", 2, 1, 1), ("c", 3, 1, 1)]);
-        let s = &mut r.sets[0];
+        let s = r.set_mut(0);
         assert_eq!(s.blocked(0), Some(Blocked::Linked));
         assert!(!s.toggle(0));
         // With the linked name staying, both others can go.
@@ -458,29 +627,29 @@ pub(crate) mod tests {
         assert_eq!(s.recoverable(), 200);
         for how in Keep::ALL {
             r.keep_all(how);
-            assert!(!ticked(&r.sets[0]).contains(&"a".to_string()), "{how:?}");
+            assert!(!ticked(&r.sets()[0]).contains(&"a".to_string()), "{how:?}");
         }
         r.keep_all(Keep::Newest);
-        assert_eq!(ticked(&r.sets[0]), ["b"]);
+        assert_eq!(ticked(&r.sets()[0]), ["b"]);
 
         // Only linked names: removing any frees nothing, and the group says why.
         let r = one(&[("a", 1, 2, 1), ("b", 2, 3, 1)]);
-        assert_eq!(r.sets[0].recoverable(), 0);
-        assert!(r.sets[0].nothing_because_of_links());
+        assert_eq!(r.sets()[0].recoverable(), 0);
+        assert!(r.sets()[0].nothing_because_of_links());
         let r = one(&[("a", 1, 1, 1), ("b", 2, 1, 1)]);
         assert_eq!(r.recoverable(), 100);
-        assert!(!r.sets[0].nothing_because_of_links());
+        assert!(!r.sets()[0].nothing_because_of_links());
     }
 
     #[test]
     fn what_the_basket_covers_cannot_be_ticked_and_does_not_stay() {
         let mut r = one(&THREE);
-        r.sets[0].toggle(0);
-        r.sets[0].toggle(1);
+        r.set_mut(0).toggle(0);
+        r.set_mut(0).toggle(1);
         // The basket takes the only copy that was staying: the ticks cannot hold.
         r.apply_basket(|c| c.path.ends_with("long-name.bin"));
         assert_eq!(r.selection(), (0, 0));
-        let s = &mut r.sets[0];
+        let s = r.set_mut(0);
         assert_eq!(s.blocked(2), Some(Blocked::InBasket));
         assert!(!s.toggle(2));
         assert!(s.toggle(0));
@@ -491,12 +660,12 @@ pub(crate) mod tests {
         assert!(req[0].keep[0].path.ends_with("b.bin"));
         // Helpers skip it too.
         r.keep_all(Keep::Oldest);
-        assert_eq!(ticked(&r.sets[0]), ["a.bin"]);
+        assert_eq!(ticked(&r.sets()[0]), ["a.bin"]);
         // Covered and ticked: unticked. Uncovered again: free.
         r.apply_basket(|c| c.path.ends_with("a.bin"));
-        assert!(ticked(&r.sets[0]).is_empty());
+        assert!(ticked(&r.sets()[0]).is_empty());
         r.apply_basket(|_| false);
-        assert!(r.sets[0].blocked(0).is_none());
+        assert!(r.sets()[0].blocked(0).is_none());
     }
 
     #[test]
@@ -504,12 +673,12 @@ pub(crate) mod tests {
         let pair = group(&[("p", 1, 1, 1), ("q", 1, 1, 1)]);
         let three = group(&THREE);
         let mut r = Results::new(&[pair, three]);
-        assert_eq!(r.sets[0].copies.len(), 3, "largest recoverable first");
-        r.sets[0].toggle(0);
-        r.sets[0].toggle(1);
+        assert_eq!(r.sets()[0].copies.len(), 3, "largest recoverable first");
+        r.set_mut(0).toggle(0);
+        r.set_mut(0).toggle(1);
         r.remove(|c| c.path.ends_with("long-name.bin") || c.path.ends_with("q"));
-        assert_eq!(r.sets.len(), 1);
-        assert_eq!(r.sets[0].copies.len(), 2);
+        assert_eq!(r.sets().len(), 1);
+        assert_eq!(r.sets()[0].copies.len(), 2);
         // The copy that stayed is gone: no tick survives.
         assert_eq!(r.selection(), (0, 0));
     }

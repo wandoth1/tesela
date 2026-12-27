@@ -5,13 +5,15 @@
 use super::*;
 use crate::demo::{self, Variant};
 use crate::demo_backend::DemoBackend;
-use crate::dups::source::DemoSource;
+use crate::dups::source::{DemoSource, Denial};
+use crate::dups::view::summary_head_key;
 use crate::testdir::TestDir;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tesela_cleaner::duplicates::{DupCopyReport, DupGroup};
 use tesela_cleaner::log::history_load;
+use tesela_cleaner::protect::ProtectionRoots;
 use tesela_cleaner::{ApproveOptions, Browser, CategoryId, Plan, Report};
 
 /// A backend that behaves like a real one where the flow can tell.
@@ -133,6 +135,7 @@ fn rig_with(fake: Fake) -> Rig {
         basket: Basket::new(),
         dups: Dups::new(Arc::new(DemoSource {
             delay: Duration::ZERO,
+            own: None,
         })),
         ctx: egui::Context::default(),
     }
@@ -146,7 +149,7 @@ fn rig(fake: Fake) -> Rig {
     r.dups
         .search_now(view, &r.protection, &r.backend, &r.basket, root);
     assert_eq!(r.dups.page, Page::Results);
-    assert!(!r.results().sets.is_empty());
+    assert!(!r.results().sets().is_empty());
     r
 }
 
@@ -156,7 +159,7 @@ impl Rig {
     }
 
     fn copies(&self) -> usize {
-        self.results().sets.iter().map(|s| s.copies.len()).sum()
+        self.results().sets().iter().map(|s| s.copies.len()).sum()
     }
 
     /// Polls until `done`, as the screen does every frame.
@@ -202,7 +205,7 @@ fn setup_offers_the_users_folders_that_are_in_the_tree_all_ticked() {
     let view = View::new(&r.tree, None);
     let root = r.tree.root();
     let folders = r.dups.folders(view, &r.protection);
-    let kinds: Vec<UserFolder> = folders.iter().map(|&(f, _)| f).collect();
+    let kinds: Vec<UserFolder> = folders.iter().map(|&(f, _, _)| f).collect();
     // The demo tree has no Desktop.
     assert_eq!(
         kinds,
@@ -247,7 +250,7 @@ fn nothing_is_ticked_after_a_search_and_one_copy_always_stays() {
     r.dups.keep_all(Keep::Newest);
     let (n, bytes) = r.dups.selection();
     assert!(n > 0 && bytes > 0);
-    for s in &r.results().sets {
+    for s in r.results().sets() {
         assert!(s.copies.iter().any(|c| !c.ticked), "a copy stays");
     }
     r.dups.clear_selection();
@@ -270,6 +273,7 @@ fn the_search_runs_on_a_thread_and_can_be_cancelled_or_dropped() {
     // Cancelled: back to setup, the thread's result is ignored.
     let slow = Arc::new(DemoSource {
         delay: Duration::from_millis(400),
+        own: None,
     });
     r.dups.source = slow;
     r.dups.page = Page::Setup;
@@ -291,7 +295,7 @@ fn the_search_runs_on_a_thread_and_can_be_cancelled_or_dropped() {
 #[test]
 fn what_a_cleaning_removes_leaves_the_results_even_during_a_search() {
     let mut r = rig(Fake::new(None));
-    let set = &r.results().sets[0];
+    let set = &r.results().sets()[0];
     let (id, path, n) = (set.id, set.copies[0].path.clone(), set.copies.len());
     let gone = Removed {
         path,
@@ -304,13 +308,21 @@ fn what_a_cleaning_removes_leaves_the_results_even_during_a_search() {
     let root = r.tree.root();
     r.dups
         .start_search(&r.ctx, &r.tree, &None, &r.protection, root);
+    // Only part of it went: nothing says which files, so it all stays listed.
+    let partly = Removed {
+        removed: false,
+        ..gone.clone()
+    };
+    r.dups.prune_removed(std::slice::from_ref(&partly));
+    let same = r.results().sets().iter().find(|s| s.id == id);
+    assert_eq!(same.map(|s| s.copies.len()), Some(n));
     r.dups.prune_removed(std::slice::from_ref(&gone));
-    let left = r.results().sets.iter().find(|s| s.id == id);
+    let left = r.results().sets().iter().find(|s| s.id == id);
     assert_eq!(left.map_or(1, |s| s.copies.len()), n - 1);
     r.wait(|d| !d.is_searching());
     assert!(
         r.results()
-            .sets
+            .sets()
             .iter()
             .flat_map(|s| &s.copies)
             .all(|c| c.path != gone.path),
@@ -323,7 +335,7 @@ fn what_a_cleaning_removes_leaves_the_results_even_during_a_search() {
         ..gone
     };
     r.dups.prune_removed(&[folder]);
-    assert!(r.results().sets.is_empty());
+    assert!(r.results().sets().is_empty());
 }
 
 #[test]
@@ -331,10 +343,16 @@ fn the_live_basket_unticks_covers_and_reaches_approval_and_execution() {
     let mut r = rig(Fake::new(None));
     r.fake.answer(Ok(DupReport::default()));
     let protection = r.protection.clone();
-    let path = r.results().sets[0].copies[0].path.clone();
+    let path = r.results().sets()[0].copies[0].path.clone();
     r.basket.add_path(path.clone(), &protection);
     r.dups.sync_basket(&r.basket, r.backend.as_ref());
-    let c = &r.results().sets[0].copies[0];
+    let c = r
+        .results()
+        .sets()
+        .iter()
+        .flat_map(|s| &s.copies)
+        .find(|c| c.path == path)
+        .unwrap();
     assert!(c.in_basket && !c.ticked);
     r.dups.keep_all(Keep::Oldest);
     r.approve();
@@ -387,7 +405,7 @@ fn sending_prunes_the_results_reports_what_left_and_writes_the_history() {
     assert_eq!(events.iter().map(Vec::len).sum::<usize>(), n);
     r.dups.close_summary();
     assert!(r.copies() <= copies - n);
-    assert!(r.results().sets.iter().all(|s| s.copies.len() > 1));
+    assert!(r.results().sets().iter().all(|s| s.copies.len() > 1));
     assert_eq!(r.dups.selection(), (0, 0));
     let history = history_load(t.path());
     assert_eq!(history.len(), 1);
@@ -402,10 +420,10 @@ fn odd_outcomes_leave_the_results_too() {
     r.dups.keep_all(Keep::Oldest);
     let paths: Vec<PathBuf> = r
         .results()
-        .sets
+        .sets()
         .iter()
-        .flat_map(|s| &s.copies)
-        .filter(|c| c.ticked)
+        // One per group: what happens to one says nothing of the others.
+        .filter_map(|s| s.copies.iter().find(|c| c.ticked))
         .map(|c| c.path.clone())
         .take(4)
         .collect();
@@ -437,13 +455,13 @@ fn odd_outcomes_leave_the_results_too() {
     r.wait(Dups::in_summary);
     let left: Vec<&PathBuf> = r
         .results()
-        .sets
+        .sets()
         .iter()
         .flat_map(|s| &s.copies)
         .map(|c| &c.path)
         .collect();
     assert!(paths[..3].iter().all(|p| !left.contains(&p)));
-    // Only in use: still there (unless its group was left with one copy).
+    assert!(left.contains(&&paths[3]), "in use: it is still there");
     assert_eq!(r.dups.selection(), (0, 0));
 }
 
@@ -460,12 +478,12 @@ fn confirm_again_elevated_and_no_log() {
     r.execute(false);
     r.wait(|d| matches!(&d.stage, Stage::Confirm(c) if c.reconfirm));
     assert_eq!(r.fake.approvals.lock().unwrap().len(), 2);
-    assert_eq!(r.dups.notice.take().map(|n| n.0), Some("confirm-reconfirm"));
+    assert_eq!(r.dups.notice.take().map(|n| n.0), Some("dup-reconfirm"));
 
     // The cleaner refuses: nothing changes and the choice is kept.
     for (error, key) in [
-        (ExecError::LogRequired, "confirm-no-log"),
-        (ExecError::Elevated, "confirm-elevated"),
+        (ExecError::LogRequired, "dup-no-log"),
+        (ExecError::Elevated, "dup-elevated"),
     ] {
         r.dups.stage = Stage::Idle;
         r.fake.answer(Err(error));
@@ -483,7 +501,7 @@ fn confirm_again_elevated_and_no_log() {
     r.approve();
     r.execute(false);
     r.wait(|d| !d.is_running());
-    assert_eq!(r.dups.notice.take().map(|n| n.0), Some("confirm-no-log"));
+    assert_eq!(r.dups.notice.take().map(|n| n.0), Some("dup-no-log"));
     assert!(r.fake.executions.lock().unwrap().is_empty());
 
     // Elevated: refused before the log; a dry run is still allowed.
@@ -494,7 +512,7 @@ fn confirm_again_elevated_and_no_log() {
     r.approve();
     r.execute(false);
     assert!(matches!(r.dups.stage, Stage::Idle));
-    assert_eq!(r.dups.notice.take().map(|n| n.0), Some("confirm-elevated"));
+    assert_eq!(r.dups.notice.take().map(|n| n.0), Some("dup-elevated"));
     r.approve();
     r.execute(true);
     r.wait(Dups::in_summary);
@@ -526,4 +544,99 @@ fn leaving_cancels_an_approval_or_a_sending() {
     assert!(matches!(&r.dups.stage, Stage::Running(x) if x.close_blocked));
     drop(r.dups);
     assert!(progress.is_cancelled());
+}
+
+/// A thread that sends nothing and is gone.
+fn dead<T>() -> Receiver<T> {
+    crossbeam_channel::bounded(1).1
+}
+
+fn dead_run(dry: bool) -> Stage {
+    Stage::Running(Box::new(Running {
+        progress: Progress::new(),
+        rx: dead(),
+        dry,
+        cancelled: false,
+        close_blocked: false,
+    }))
+}
+
+#[test]
+fn a_dead_thread_is_never_silent() {
+    let mut r = rig(Fake::new(None));
+    r.dups.stage = Stage::Approving {
+        rx: dead(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        reconfirm: false,
+    };
+    r.dups.poll(&r.ctx, &r.backend, &r.basket);
+    assert!(matches!(r.dups.stage, Stage::Idle));
+    assert_eq!(
+        r.dups.notice.take().map(|n| n.0),
+        Some("dup-approve-failed")
+    );
+
+    // A simulation touches nothing: the results stay.
+    r.dups.stage = dead_run(true);
+    r.dups.poll(&r.ctx, &r.backend, &r.basket);
+    assert!(matches!(r.dups.stage, Stage::Idle));
+    assert_eq!(r.dups.notice.take().map(|n| n.0), Some("dup-dry-failed"));
+    assert!(r.dups.outcome.is_some() && !r.dups.send_failed);
+
+    // A real sending may have moved some: the results go, and it is said until a new search.
+    r.dups.stage = dead_run(false);
+    r.dups.poll(&r.ctx, &r.backend, &r.basket);
+    assert!(matches!(r.dups.stage, Stage::Idle));
+    assert!(r.dups.outcome.is_none() && r.dups.send_failed);
+    assert_eq!(r.dups.page, Page::Setup);
+    let root = r.tree.root();
+    r.dups
+        .start_search(&r.ctx, &r.tree, &None, &r.protection, root);
+    assert!(!r.dups.send_failed);
+}
+
+#[test]
+fn teselas_own_folder_is_offered_disabled_with_its_reason() {
+    let mut r = rig_with(Fake::new(None));
+    let view = View::new(&r.tree, None);
+    let root = r.tree.root();
+    let downloads = r.dups.folders(view, &r.protection)[0].1;
+    let own = r.tree.path(downloads);
+    r.protection = Arc::new(Protection::new(&ProtectionRoots {
+        denied: vec![own.clone()],
+        ..ProtectionRoots::default()
+    }));
+    r.dups = Dups::new(Arc::new(DemoSource {
+        delay: Duration::ZERO,
+        own: Some(own),
+    }));
+    let folders = r.dups.folders(view, &r.protection);
+    assert_eq!(folders.len(), 5, "it does not vanish");
+    assert_eq!(folders[0].2, Some(Denial::OwnFolder));
+    assert_eq!(
+        r.dups.denial(&r.tree, &r.protection, downloads),
+        Some(Denial::OwnFolder)
+    );
+    assert!(!r.dups.searchable(view, &r.protection, downloads));
+    let roots = r.dups.roots(view, &r.protection, root);
+    assert!(roots.len() == 4 && !roots.contains(&downloads));
+}
+
+#[test]
+fn the_summary_only_says_sent_when_something_was() {
+    let report = |dry_run, recycled, unverified| DupReport {
+        dry_run,
+        recycled,
+        unverified,
+        ..DupReport::default()
+    };
+    for (r, key) in [
+        (report(false, 2, 0), "dup-sum-head"),
+        (report(false, 0, 0), "dup-sum-none"),
+        (report(false, 0, 1), "dup-sum-unconfirmed"),
+        (report(true, 2, 0), "dup-sum-dry"),
+        (report(true, 0, 0), "dup-sum-dry-none"),
+    ] {
+        assert_eq!(summary_head_key(&r), key);
+    }
 }
