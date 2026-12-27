@@ -23,6 +23,7 @@
 //!   MEASURED difference in each volume's free space before and after.
 //! * **Simulation** (`dry_run`): performs everything except destructive actions and records the identities it would affect.
 
+use crate::duplicates::ContentCheck;
 use crate::engine::{self, Event, Mode, Outcome, RootStatus, StatsSnapshot, Unit, UnitSpec};
 use crate::log::LogWriter;
 use crate::paths::PathKey;
@@ -44,7 +45,7 @@ use std::time::Duration;
 use windows::core::HRESULT;
 
 /// How many plan rejections are recorded in the log (the rest are summarized on one line).
-const MAX_REJECTED_NOTES: usize = 200;
+pub(crate) const MAX_REJECTED_NOTES: usize = 200;
 
 /// Execution options.
 #[derive(Clone, Default)]
@@ -86,6 +87,10 @@ pub struct Progress {
     /// Completed and total plan items.
     pub items_done: AtomicUsize,
     pub items_total: AtomicUsize,
+    /// Duplicates only ([`Cleaner::execute_duplicates`]): bytes of contents read again so far, and to read in all. A file
+    /// that will not be read takes its bytes out of the total. Both stay 0 when cleaning the basket.
+    pub bytes_hashed: AtomicU64,
+    pub bytes_to_hash: AtomicU64,
 }
 
 impl Progress {
@@ -97,6 +102,8 @@ impl Progress {
             phase: AtomicU8::new(Phase::Preparing as u8),
             items_done: AtomicUsize::new(0),
             items_total: AtomicUsize::new(0),
+            bytes_hashed: AtomicU64::new(0),
+            bytes_to_hash: AtomicU64::new(0),
         })
     }
     pub fn phase(&self) -> Phase {
@@ -108,6 +115,10 @@ impl Progress {
             4 => Phase::Verifying,
             _ => Phase::Done,
         }
+    }
+    /// The flag a log write error sets, to stop at the next safe point.
+    pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
     }
     /// Sets the current phase (used by the executor and the demo's simulated backend).
     pub fn set_phase(&self, p: Phase) {
@@ -385,14 +396,8 @@ fn elevated_from(state: Option<bool>) -> bool {
 }
 
 impl Cleaner {
-    /// Executes the plan. Blocks (the interface runs it on its own thread); progress and cancellation are reported through `progress`.
-    pub fn execute(
-        &self,
-        plan: &Plan,
-        opts: &ExecOptions,
-        progress: &Arc<Progress>,
-    ) -> Result<Report, ExecError> {
-        progress.set_phase(Phase::Preparing);
+    /// What must hold before anything is touched; shared by [`Cleaner::execute`] and [`Cleaner::execute_duplicates`].
+    pub(crate) fn gate(&self, opts: &ExecOptions) -> Result<(), ExecError> {
         // E1: DO NOT CLEAN WHILE ELEVATED (or empty the Recycle Bin). Dry runs may continue. Check this BEFORE anything else
         // and here in `cleaner` (not only in the interface): the manifest is `asInvoker`, so an elevated process launching
         // Tesela passes its privileges to it.
@@ -410,6 +415,18 @@ impl Cleaner {
             }
             return Err(ExecError::LogRequired);
         }
+        Ok(())
+    }
+
+    /// Executes the plan. Blocks (the interface runs it on its own thread); progress and cancellation are reported through `progress`.
+    pub fn execute(
+        &self,
+        plan: &Plan,
+        opts: &ExecOptions,
+        progress: &Arc<Progress>,
+    ) -> Result<Report, ExecError> {
+        progress.set_phase(Phase::Preparing);
+        self.gate(opts)?;
         // A log write error triggers cancellation: cleanup stops at the next safe point.
         if let Some(l) = &opts.log {
             l.cancel_on_error(progress.cancel.clone());
@@ -536,8 +553,7 @@ impl Cleaner {
                 add_vol(volume::volume_root(&bi.original_parent));
             }
         }
-        let free = |r: &Path| tesela_scanner::volume_space(r).map(|v| v.free).ok();
-        let before: Vec<Option<u64>> = roots.iter().map(|r| free(r)).collect();
+        let before = free_space(&roots);
 
         let sink = opts.log.as_ref().map(|l| l.sink());
 
@@ -642,7 +658,7 @@ impl Cleaner {
         // 3. Items going to the Recycle Bin: verify, release the handle, call IFileOperation with a receiver, then judge by identity.
         if !recyc.is_empty() {
             progress.set_phase(Phase::Recycling);
-            self.recycle_items(&recyc, opts, progress, sink.clone(), &mut report);
+            self.recycle_items(&recyc, opts, progress, sink.clone(), &mut report, None);
         }
 
         progress.set_phase(Phase::Verifying);
@@ -676,24 +692,7 @@ impl Cleaner {
             report.bin_total_after = recycle::bin_totals().ok().map(|t| t.1);
         }
         if !opts.dry_run {
-            // NTFS may take a moment to reflect freed space.
-            std::thread::sleep(Duration::from_millis(250));
-            let mut delta: i64 = 0;
-            let mut all = true;
-            for (r, b) in roots.iter().zip(&before) {
-                match (b, free(r)) {
-                    (Some(b), Some(a)) => {
-                        delta += a as i64 - *b as i64;
-                        report.volumes.push(VolumeDelta {
-                            root: r.clone(),
-                            free_before: *b,
-                            free_after: a,
-                        });
-                    }
-                    _ => all = false,
-                }
-            }
-            report.freed_now = (all && !roots.is_empty()).then_some(delta);
+            (report.volumes, report.freed_now) = measured(&roots, &before);
         }
         if let Some(l) = &opts.log {
             l.write_note(
@@ -873,13 +872,17 @@ impl Cleaner {
     ///    become `NotRecycled(Stopped)`, as stated in the summary. Nothing is lost in a chain.
     ///
     /// Log and flush each item as soon as it finishes; record the paths before each operation.
-    fn recycle_items(
+    ///
+    /// `contents` is `None` for the basket. The duplicate operation (§3.12) passes its rule that each file's contents must
+    /// match its kept copy: see [`Cleaner::prepare_checked`]. Everything else is the same code.
+    pub(crate) fn recycle_items(
         &self,
         items: &[&PlanItem],
         opts: &ExecOptions,
         progress: &Arc<Progress>,
         sink: Option<Arc<engine::EventSink>>,
         report: &mut Report,
+        contents: Option<&ContentCheck<'_>>,
     ) {
         let shell: &dyn RecycleShell = self.shell.as_ref();
         let mut results: HashMap<usize, (ItemStatus, StatsSnapshot)> = HashMap::new();
@@ -903,29 +906,29 @@ impl Cleaner {
                 l.flush();
             }
         };
-        // A3-M1: did a watcher detect a change inside any operation directory since it was measured?
-        let watch_changed = |entries: &[(&PlanItem, Pending)]| {
-            entries
-                .iter()
-                .any(|(_, p)| p.watch.as_ref().is_some_and(|w| w.changed()))
-        };
-        // Do not submit the operation: record its items as "changed since approval".
-        let reject_changed =
-            |entries: &[(&PlanItem, Pending)],
+        // A3-M1: take out of the operation what a watcher saw change: a directory since it was measured (it runs alone), or
+        // a duplicate copy since its contents were hashed. Each is recorded as "changed since approval".
+        let drop_changed =
+            |entries: &mut Vec<(&PlanItem, Pending)>,
              results: &mut HashMap<usize, (ItemStatus, StatsSnapshot)>| {
-                for (it, _) in entries {
-                    emit(it, None, 0, Outcome::Changed);
-                    results.insert(
-                        it.id,
-                        (
-                            ItemStatus::Root(RootStatus::Changed),
-                            StatsSnapshot {
-                                changed: 1,
-                                ..StatsSnapshot::default()
-                            },
-                        ),
-                    );
-                }
+                entries.retain(|(it, p)| {
+                    let changed = p.watch.as_ref().is_some_and(|w| w.changed());
+                    if changed {
+                        emit(it, None, 0, Outcome::Changed);
+                        results.insert(
+                            it.id,
+                            (
+                                ItemStatus::Root(RootStatus::Changed),
+                                StatsSnapshot {
+                                    changed: 1,
+                                    ..StatsSnapshot::default()
+                                },
+                            ),
+                        );
+                    }
+                    !changed
+                });
+                !entries.is_empty()
             };
         let mut stopped = false;
         for chunk in items.chunks(RECYCLE_CHUNK) {
@@ -959,7 +962,7 @@ impl Cleaner {
             for &it in chunk {
                 let mut st = StatsSnapshot::default();
                 progress.entries.fetch_add(1, Ordering::Relaxed);
-                match self.prepare_recycle(it, &mut st) {
+                match self.prepare_checked(it, &mut st, contents) {
                     Prepared::Ready(mut p) if opts.dry_run => {
                         // The dry run also measures what a real submission would measure.
                         if let Err((status, o)) = self.fresh_size(it, &mut p, &mut st, cancel) {
@@ -1017,7 +1020,7 @@ impl Cleaner {
                     // second reading takes a few milliseconds and falls within the window where it is needed. Occupancy is
                     // a HEURISTIC, not a guarantee: a third party can change it before the shell acts, and the shell decides
                     // independently whether the item fits.
-                    let entries: Vec<(&PlanItem, Pending)> = if first_is_dir {
+                    let mut entries: Vec<(&PlanItem, Pending)> = if first_is_dir {
                         queue.pop_front();
                         let Some((it, mut p)) = slots[first].take() else {
                             continue;
@@ -1143,36 +1146,19 @@ impl Cleaner {
                     if entries.is_empty() {
                         continue;
                     }
-                    let paths: Vec<PathBuf> = entries.iter().map(|(_, p)| p.path.clone()).collect();
-                    // Carry the approved identity with the path: the receiver checks it in `PreDeleteItem`.
-                    // A FILE also carries its guard handle and counted size: `PreDeleteItem` measures it again (A2-B1).
-                    let send: Vec<recycle::SendItem> = entries
-                        .iter()
-                        .map(|(it, p)| recycle::SendItem {
-                            path: p.path.clone(),
-                            identity: p.identity,
-                            // A3-M1: a DIRECTORY carries the change monitor opened before measurement.
-                            watch: p.watch.clone(),
-                            size_guard: (!it.is_dir()).then(|| recycle::SizeGuard {
-                                handle: p.held.clone(),
-                                budget: p.size,
-                            }),
-                        })
-                        .collect();
                     #[cfg(test)]
-                    for p in &paths {
-                        crate::engine::test_hooks::before_shell(p);
+                    for (_, p) in &entries {
+                        crate::engine::test_hooks::before_shell(&p.path);
                     }
                     // A3-M1 (audit S1): check AGAIN BEFORE writing the intent line. A folder that already changed must not leave
                     // a `recycle-begin` without a submission; check it again just after writing the line (the last step before
                     // the shell), because writing takes time and falls within the race window.
-                    if watch_changed(&entries) {
-                        reject_changed(&entries, &mut results);
-                        drop(entries);
+                    if !drop_changed(&mut entries, &mut results) {
                         continue;
                     }
                     // Before submitting paths to the shell, record and flush the INTENT (the batch's path list): after a forced
                     // close, this shows what may have been moved. If it cannot be written, submit NOTHING to the shell.
+                    let paths: Vec<PathBuf> = entries.iter().map(|(_, p)| p.path.clone()).collect();
                     if let Some(l) = &opts.log
                         && l.write_intent("recycle-begin", &paths).is_err()
                     {
@@ -1192,11 +1178,25 @@ impl Cleaner {
                     // A3-M1: the final check before the shell. If the monitor saw a change inside the directory since measurement,
                     // the measurement is stale: do not submit it ("changed since approval"). A directory runs alone; in the
                     // shell operation, `PreDeleteItem` checks the same monitor again and stops it if the check passes.
-                    if watch_changed(&entries) {
-                        reject_changed(&entries, &mut results);
-                        drop(entries);
+                    if !drop_changed(&mut entries, &mut results) {
                         continue;
                     }
+                    // Carry the approved identity with the path: the receiver checks it in `PreDeleteItem`.
+                    // A FILE also carries its guard handle and counted size: `PreDeleteItem` measures it again (A2-B1).
+                    let send: Vec<recycle::SendItem> = entries
+                        .iter()
+                        .map(|(it, p)| recycle::SendItem {
+                            path: p.path.clone(),
+                            identity: p.identity,
+                            // A3-M1: a DIRECTORY carries the change monitor opened before measurement (a duplicate copy, the
+                            // stamp taken before it was hashed).
+                            watch: p.watch.clone(),
+                            size_guard: (!it.is_dir()).then(|| recycle::SizeGuard {
+                                handle: p.held.clone(),
+                                budget: p.size,
+                            }),
+                        })
+                        .collect();
                     let outcome = shell.recycle(&send);
                     // Do not lose shell or COM errors: record them in the local log and summary. The `E_ABORT` generated by the
                     // receiver to stop a batch is NOT a shell error; the stop reason is recorded in `stop_reason`.
@@ -1399,7 +1399,15 @@ impl Cleaner {
     ///   the item. The shell can still recycle it (the handle shares `DELETE`): the guard does NOT prevent renaming the item
     ///   itself or placing a replacement at its path. `PreDeleteItem` monitors this by comparing identity just before the shell
     ///   acts. The guard also allows a final check that the approved object ended up in the Recycle Bin.
-    fn prepare_recycle(&self, it: &PlanItem, st: &mut StatsSnapshot) -> Prepared {
+    ///
+    /// With `contents` (duplicate copies, always files), the guard handle does not share write access, and after it is open
+    /// the contents are hashed and the file's stamp is watched (see [`ContentCheck::verify`]).
+    fn prepare_checked(
+        &self,
+        it: &PlanItem,
+        st: &mut StatsSnapshot,
+        contents: Option<&ContentCheck<'_>>,
+    ) -> Prepared {
         let UnitSpec::Entry {
             path,
             approved,
@@ -1412,6 +1420,11 @@ impl Cleaner {
         };
         #[cfg(test)]
         crate::engine::test_hooks::before_open(path);
+        if let Some(c) = contents
+            && let Err((status, o)) = c.before_open(it)
+        {
+            return Prepared::Rejected(status, o);
+        }
         let opened = if *is_dir {
             sys::open_path_for_rename(path)
         } else {
@@ -1462,7 +1475,12 @@ impl Cleaner {
             h
         } else {
             drop(h);
-            let g = match sys::open_path_for_rename(&final_path) {
+            let guard = if contents.is_some() {
+                sys::open_guard_deny_write(&final_path)
+            } else {
+                sys::open_path_for_rename(&final_path)
+            };
+            let g = match guard {
                 Ok(g) => g,
                 Err(c) => return map_open_error(c, st),
             };
@@ -1492,11 +1510,20 @@ impl Cleaner {
                 Some(m.alloc.max(m.logical)),
             )
         };
+        let held = Arc::new(held);
+        // Duplicate copies: from here on nobody can write the file, so its contents are read now.
+        let watch = match contents {
+            Some(c) => match c.verify(it, &held) {
+                Ok(w) => Some(Arc::new(w)),
+                Err((status, o)) => return Prepared::Rejected(status, o),
+            },
+            None => None,
+        };
         Prepared::Ready(Box::new(Pending {
             path: final_path,
             identity: m.identity,
             links: m.links,
-            held: Arc::new(held),
+            held,
             size,
             last,
             // What to report if it reaches the Recycle Bin: the approved amount until `fresh_size` measures it again (GM-m6).
@@ -1511,8 +1538,14 @@ impl Cleaner {
                 m.logical
             },
             snapshot: None,
-            watch: None,
+            watch,
         }))
+    }
+
+    /// [`Cleaner::prepare_checked`] as the basket uses it.
+    #[cfg(test)]
+    fn prepare_recycle(&self, it: &PlanItem, st: &mut StatsSnapshot) -> Prepared {
+        self.prepare_checked(it, st, None)
     }
 
     /// R6 + A2-m1: does the directory still match its state just before submission? Three outcomes:
@@ -1568,6 +1601,11 @@ impl Cleaner {
                 return changed(st);
             };
             if m.identity != p.identity || m.is_dir || m.delete_pending || m.links != p.links {
+                return changed(st);
+            }
+            // A duplicate copy carries the stamp taken before it was hashed (a basket file carries none): size, last write
+            // and change time must not have moved.
+            if p.watch.as_ref().is_some_and(|w| w.changed()) {
                 return changed(st);
             }
             // M-1: check the minimum age again, now just before the operation.
@@ -1639,6 +1677,40 @@ impl Cleaner {
             Remeasure::Incomplete | Remeasure::Failed => changed(st),
         }
     }
+}
+
+/// Free space of each volume root, or `None` if it cannot be read.
+pub(crate) fn free_space(roots: &[PathBuf]) -> Vec<Option<u64>> {
+    roots
+        .iter()
+        .map(|r| tesela_scanner::volume_space(r).map(|v| v.free).ok())
+        .collect()
+}
+
+/// The measured change in free space since `before` (see [`free_space`]): per volume, and their sum if all could be read.
+pub(crate) fn measured(
+    roots: &[PathBuf],
+    before: &[Option<u64>],
+) -> (Vec<VolumeDelta>, Option<i64>) {
+    // NTFS may take a moment to reflect freed space.
+    std::thread::sleep(Duration::from_millis(250));
+    let mut volumes = Vec::new();
+    let mut delta: i64 = 0;
+    let mut all = true;
+    for ((r, b), a) in roots.iter().zip(before).zip(free_space(roots)) {
+        match (b, a) {
+            (Some(b), Some(a)) => {
+                delta += a as i64 - *b as i64;
+                volumes.push(VolumeDelta {
+                    root: r.clone(),
+                    free_before: *b,
+                    free_after: a,
+                });
+            }
+            _ => all = false,
+        }
+    }
+    (volumes, (all && !roots.is_empty()).then_some(delta))
 }
 
 /// What is known about the contents of a directory the shell did not submit (see [`Cleaner::dir_check`]).

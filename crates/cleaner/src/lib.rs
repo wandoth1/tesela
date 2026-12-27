@@ -15,6 +15,7 @@
 
 pub mod backend;
 pub mod basket;
+pub mod duplicates;
 pub mod engine;
 pub mod exec;
 pub mod log;

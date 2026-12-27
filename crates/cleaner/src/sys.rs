@@ -12,6 +12,8 @@
 //! * [`open_file_exclusive`]: `DELETE` access with `dwShareMode = 0`. Exclusive opening also checks whether the item is
 //!   "in use" (`ERROR_SHARING_VIOLATION`), closes the `FILE_SHARE_DELETE` case, and prevents replacement between checking
 //!   and acting.
+//! * [`open_guard_deny_write`], [`open_kept`], and [`open_for_hashing`]: the handles used when sending duplicate copies
+//!   (PLAN.md §3.12). None of them shares write access, so while one is open nobody can change the file's contents.
 //! * [`delete_on_handle`]: applies `FileDispositionInfoEx` (DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE) to the
 //!   open handle; on file systems without POSIX support, it falls back to `FileDispositionInfo` (deletes when the handle closes).
 #![allow(unsafe_code)]
@@ -26,8 +28,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_TOO_LARGE, ERROR_INVALID_DATA, ERROR_INVALID_FUNCTION,
-    ERROR_INVALID_PARAMETER, ERROR_IO_INCOMPLETE, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
+    CloseHandle, ERROR_FILE_TOO_LARGE, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_DATA, ERROR_INVALID_FUNCTION, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
+    ERROR_IO_INCOMPLETE, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
     ERROR_OPERATION_ABORTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, RtlNtStatusToDosError,
     UNICODE_STRING, WAIT_OBJECT_0,
 };
@@ -39,14 +42,16 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO,
-    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_STANDARD_INFO, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo,
-    FileDispositionInfoEx, FileIdExtdDirectoryInfo, FileIdInfo, FileStandardInfo,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OPEN_EXISTING, ReadDirectoryChangesW,
-    ReadFile, SetFileInformationByHandle, VOLUME_NAME_DOS,
+    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+    FILE_FLAG_SEQUENTIAL_SCAN, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY,
+    FILE_NAME_NORMALIZED, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_STREAM_INFO,
+    FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    FileIdExtdDirectoryInfo, FileIdInfo, FileStandardInfo, FileStreamInfo, FindClose,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, OPEN_EXISTING, ReadDirectoryChangesW, ReadFile,
+    SetFileInformationByHandle, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED,
@@ -216,6 +221,15 @@ fn nt_to_win32(status: i32) -> Win32 {
 /// Used to capture identities and open category roots; destructive operations use [`open_rel`] or
 /// [`open_file_exclusive`] and verify the handle's identity.
 pub fn open_path(path: &Path, access: u32, share: u32) -> Result<Handle, Win32> {
+    open_flags(
+        path,
+        access,
+        share,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+}
+
+fn open_flags(path: &Path, access: u32, share: u32, flags: u32) -> Result<Handle, Win32> {
     let p = wide_long(path);
     // SAFETY: `p` is a NUL-terminated UTF-16 string that remains alive for the call; the other arguments are constants or
     // permitted null pointers (no security attributes or template).
@@ -226,7 +240,7 @@ pub fn open_path(path: &Path, access: u32, share: u32) -> Result<Handle, Win32> 
             share,
             std::ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            flags,
             std::ptr::null_mut(),
         )
     };
@@ -736,6 +750,192 @@ pub(crate) fn delete_on_handle(h: &Handle) -> Result<(), Win32> {
     if ok == 0 { Err(last_error()) } else { Ok(()) }
 }
 
+// ---- Duplicate copies (PLAN.md §3.12) ----------------------------------------------------------------------------------
+
+/// Attributes that say the contents are not (all) on the disk. `RECALL_ON_OPEN` is only reported by a directory listing,
+/// never by a handle (see [`listing_attributes`]).
+pub const CLOUD_ONLY_ATTRIBUTES: u32 = 0x0000_1000 | 0x0004_0000 | 0x0040_0000;
+
+/// Attributes of the directory entry at `path`, looked up in its folder WITHOUT opening it.
+pub fn listing_attributes(path: &Path) -> Result<u32, Win32> {
+    // A lookup reads these characters as a pattern, and could describe another entry.
+    let pattern = |c: u16| [b'*', b'?', b'<', b'>', b'"'].map(u16::from).contains(&c);
+    if path
+        .file_name()
+        .is_none_or(|n| n.encode_wide().any(pattern))
+    {
+        return Err(ERROR_INVALID_NAME);
+    }
+    let p = wide_long(path);
+    // SAFETY: the structure is made of integers and integer arrays, so all zeros is a valid value.
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: `p` is NUL-terminated and outlives the call; `data` is writable and of the type `FindExInfoBasic` fills; the
+    // other arguments are the documented values for an unfiltered search.
+    let search = unsafe {
+        FindFirstFileExW(
+            p.as_ptr(),
+            FindExInfoBasic,
+            (&raw mut data).cast(),
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if search == INVALID_HANDLE_VALUE {
+        return Err(last_error());
+    }
+    // SAFETY: `search` is the valid search handle just returned; it is closed only here.
+    unsafe { FindClose(search) };
+    Ok(data.dwFileAttributes)
+}
+
+/// Like [`open_for_query`], without recalling cloud contents.
+pub fn open_for_query_no_recall(path: &Path) -> Result<Handle, Win32> {
+    open_flags(
+        path,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_ALL,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
+    )
+}
+
+/// The guard handle of a duplicate copy: the access of [`open_path_for_rename`], sharing read and delete but NOT write.
+/// While it is open nobody can open the file to write it, and the shell can still move it. Opening it fails with
+/// [`SHARING_VIOLATION`] if anyone already has write access, including through a mapped view whose handle was closed.
+pub fn open_guard_deny_write(path: &Path) -> Result<Handle, Win32> {
+    open_flags(
+        path,
+        DELETE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
+    )
+}
+
+/// The lock of a kept copy: opens it to read, sharing ONLY read, so that while it is open nobody can change, rename or
+/// delete it. A link is opened itself and cloud contents are not recalled. A folder cannot be opened this way.
+pub fn open_kept(path: &Path) -> Result<Handle, Win32> {
+    open_flags(
+        path,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_SEQUENTIAL_SCAN,
+    )
+}
+
+/// Opens a duplicate copy to read its contents while its guard handle is held. Sharing read and delete, NOT write. The
+/// caller checks that it is the same object as the guard's.
+pub fn open_for_hashing(path: &Path) -> Result<Handle, Win32> {
+    open_flags(
+        path,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_SEQUENTIAL_SCAN,
+    )
+}
+
+/// Reads the next bytes of a file opened with `FILE_READ_DATA` (synchronous). 0 means the end of the file.
+pub fn read_chunk(h: &Handle, buf: &mut [u8]) -> Result<usize, Win32> {
+    let mut got = 0u32;
+    let want = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    // SAFETY: `h.0` is a valid handle; `buf` is writable for at least `want` bytes and `got` is writable; no OVERLAPPED.
+    let ok = unsafe {
+        ReadFile(
+            h.0,
+            buf.as_mut_ptr().cast(),
+            want,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(last_error());
+    }
+    Ok(got as usize)
+}
+
+/// What must not move between hashing a file and handing it to the shell: logical size, last write time, and change time
+/// (which also moves when attributes, names, links or streams change, and when the write time is put back).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    pub logical: u64,
+    pub written: i64,
+    pub changed: i64,
+}
+
+/// The open object's current [`Stamp`].
+pub fn stamp(h: &Handle) -> Result<Stamp, Win32> {
+    let basic: FILE_BASIC_INFO = query_info(h, FileBasicInfo)?;
+    let std_info: FILE_STANDARD_INFO = query_info(h, FileStandardInfo)?;
+    Ok(Stamp {
+        logical: std_info.EndOfFile.max(0) as u64,
+        written: basic.LastWriteTime,
+        changed: basic.ChangeTime,
+    })
+}
+
+/// Largest stream listing accepted by [`stream_names`].
+const MAX_STREAM_BYTES: usize = 64 * 1024;
+
+/// Names of the data streams of an open file (`FileStreamInfo`), as the system writes them: `::$DATA` is the contents and
+/// `:name:$DATA` a named stream. A listing that does not fit [`MAX_STREAM_BYTES`] or is inconsistent is an error.
+pub fn stream_names(h: &Handle) -> Result<Vec<Vec<u16>>, Win32> {
+    const NEXT: usize = offset_of!(FILE_STREAM_INFO, NextEntryOffset);
+    const NAME_LEN: usize = offset_of!(FILE_STREAM_INFO, StreamNameLength);
+    const NAME: usize = offset_of!(FILE_STREAM_INFO, StreamName);
+    let mut words = 512usize;
+    loop {
+        let mut buf = vec![0u64; words];
+        let len = std::mem::size_of_val(buf.as_slice());
+        // SAFETY: `h.0` is a valid handle; `buf` is writable memory of `len` bytes, aligned to 8.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                h.0,
+                FileStreamInfo,
+                buf.as_mut_ptr().cast::<c_void>(),
+                len as u32,
+            )
+        };
+        if ok == 0 {
+            let e = last_error();
+            if e == ERROR_HANDLE_EOF {
+                return Ok(Vec::new());
+            }
+            if (e == ERROR_MORE_DATA || e == ERROR_INSUFFICIENT_BUFFER) && len < MAX_STREAM_BYTES {
+                words *= 2;
+                continue;
+            }
+            return Err(e);
+        }
+        // SAFETY: `buf` is initialized memory of `len` bytes and is not modified while this view exists.
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        loop {
+            if !off.is_multiple_of(8) || off + NAME > len {
+                return Err(ERROR_INVALID_DATA);
+            }
+            let rec = &bytes[off..];
+            let next = read_u32(rec, NEXT) as usize;
+            let name_len = read_u32(rec, NAME_LEN) as usize;
+            if !name_len.is_multiple_of(2) || NAME + name_len > rec.len() {
+                return Err(ERROR_INVALID_DATA);
+            }
+            out.push(
+                rec[NAME..NAME + name_len]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_ne_bytes(*c))
+                    .collect(),
+            );
+            if next == 0 {
+                return Ok(out);
+            }
+            off += next;
+        }
+    }
+}
+
 // ---- Directory change monitoring (A3-M1) -----------------------------------------------------------------------------
 
 /// Why a directory could not be monitored. FAILS CLOSED: without monitoring, it is not submitted.
@@ -811,8 +1011,13 @@ pub fn fail_watch_under(root: &Path) -> FailWatchGuard {
 /// System limitation (documented, not hidden): NTFS delays SIZE and LAST-WRITE notifications for a file that someone still
 /// has open until it is closed or the cache is flushed; additions, removals, and renames are reported immediately. A writer
 /// that keeps a file open and enlarges it may not generate a notification during the monitoring window.
+///
+/// The same type also watches ONE FILE ([`DirWatch::over_file`]): a duplicate copy whose [`Stamp`] must not move after its
+/// contents were hashed. It is asked in the same places, so the executor and the shell receiver need no second path.
 pub struct DirWatch {
     inner: std::sync::Mutex<Option<Box<WatchInner>>>,
+    /// For a watch over one file: its guard handle and its stamp before it was hashed.
+    file: Option<(std::sync::Arc<Handle>, Stamp)>,
     /// A change occurred (or monitoring failed): this never returns to `false`.
     changed: std::sync::atomic::AtomicBool,
 }
@@ -879,8 +1084,19 @@ impl DirWatch {
         inner.pending = true;
         Ok(DirWatch {
             inner: std::sync::Mutex::new(Some(inner)),
+            file: None,
             changed: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Watches the file open in `held`: any later difference from `before`, or a failure to read it, is a change. Nothing is
+    /// monitored in the background; [`DirWatch::changed`] reads the stamp each time it is asked, also after `stop`.
+    pub fn over_file(held: std::sync::Arc<Handle>, before: Stamp) -> DirWatch {
+        DirWatch {
+            inner: std::sync::Mutex::new(None),
+            file: Some((held, before)),
+            changed: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     /// Did anything change (or fail) since monitoring started? Checks without waiting. After [`DirWatch::stop`], returns
@@ -888,6 +1104,12 @@ impl DirWatch {
     pub fn changed(&self) -> bool {
         use std::sync::atomic::Ordering;
         if self.changed.load(Ordering::SeqCst) {
+            return true;
+        }
+        if let Some((held, before)) = &self.file
+            && stamp(held) != Ok(*before)
+        {
+            self.changed.store(true, Ordering::SeqCst);
             return true;
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
