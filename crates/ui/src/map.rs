@@ -1271,6 +1271,16 @@ pub(crate) fn menu_items(ui: &mut Ui, env: &mut Env, ex: &mut Explore, sel: Sel)
         platform::show_properties_async(tree.path(node));
         ui.close();
     }
+    if let Some(why) = ex.duplicates_menu(sel) {
+        let b = ui.add_enabled(why.is_none(), egui::Button::new(tr.t("dup-menu-here")));
+        if let Some(why) = why {
+            b.clone().on_disabled_hover_text(tr.t(why));
+        }
+        if b.clicked() {
+            ex.find_duplicates_in(node);
+            ui.close();
+        }
+    }
     ui.separator();
     let now = ui.input(|i| i.time);
     let disabled = |ui: &mut Ui, label: String, why: &str| {

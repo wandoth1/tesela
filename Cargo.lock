@@ -2875,6 +2875,7 @@ dependencies = [
  "serde",
  "sys-locale",
  "tesela-cleaner",
+ "tesela-dupes",
  "tesela-layout",
  "tesela-model",
  "tesela-scanner",

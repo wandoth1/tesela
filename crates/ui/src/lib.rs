@@ -15,6 +15,7 @@ pub mod demo;
 pub mod demo_backend;
 pub mod describe;
 mod details;
+mod dups;
 pub mod error;
 pub mod explore;
 pub mod fonts;
@@ -33,8 +34,8 @@ mod update;
 mod widgets;
 
 pub use app::{
-    BackendRef, CleanStart, DemoOptions, LangPref, MapStart, Options, Settings, StartScreen,
-    TeselaUi, TransportRef, UpdatePrefs,
+    BackendRef, CleanStart, DemoOptions, DupStart, LangPref, MapStart, Options, Settings,
+    StartScreen, TeselaUi, TransportRef, UpdatePrefs,
 };
 pub use i18n::{Lang, Tr};
 pub use theme::ThemePref;

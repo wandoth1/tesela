@@ -104,6 +104,21 @@ pub enum StartScreen {
     Map(MapStart),
     /// A screen of the cleaning flow, with SIMULATED support (captures and tests).
     Clean(CleanStart),
+    /// Demonstration scanning on the duplicates view.
+    Duplicates(DupStart),
+}
+
+/// Duplicates screen with which the demonstration starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DupStart {
+    /// What to search.
+    Setup,
+    /// The groups found.
+    Results,
+    /// The confirmation, with some copies ticked.
+    Confirm,
+    /// The summary of a (simulated) sending.
+    Summary,
 }
 
 /// Cleaning screen with which the demonstration starts.
@@ -362,6 +377,18 @@ impl TeselaUi {
                 };
                 let mut ex = Explore::demo(req, variant, ui.animate, ui.backend.clone());
                 ex.demo_clean(&ui.backend, c, ui.dry_run);
+                ui.screen = Screen::Explore(Box::new(ex));
+            }
+            (Some(d), StartScreen::Duplicates(what)) => {
+                let req = ui.demo_request();
+                ui.last_request = Some(req.clone());
+                let variant = if d.stopped {
+                    demo::Variant::Stopped
+                } else {
+                    demo::Variant::Complete
+                };
+                let mut ex = Explore::demo(req, variant, ui.animate, ui.backend.clone());
+                ex.demo_duplicates(&ui.backend, what, ui.dry_run);
                 ui.screen = Screen::Explore(Box::new(ex));
             }
             _ => {}
@@ -664,6 +691,10 @@ impl TeselaUi {
         match &mut self.screen {
             Screen::Explore(e) if e.flow.is_running() => {
                 e.flow.block_close();
+                true
+            }
+            Screen::Explore(e) if e.dups.is_running() => {
+                e.dups.block_close();
                 true
             }
             // “Wipe Safe” is also launched from the scanning screen.

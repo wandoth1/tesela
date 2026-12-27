@@ -120,6 +120,14 @@ impl Tr {
         self.bundle.has_message(id)
     }
 
+    /// Calendar date as digits: day/month/year in Spanish, year-month-day in English.
+    pub fn date(&self, year: i64, month: u32, day: u32) -> String {
+        match self.lang {
+            Lang::Es => format!("{day:02}/{month:02}/{year}"),
+            Lang::En => format!("{year}-{month:02}-{day:02}"),
+        }
+    }
+
     fn decimal(&self) -> char {
         match self.lang {
             Lang::Es => ',',
@@ -284,7 +292,7 @@ mod catalog_tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    const SOURCES: [(&str, &str); 19] = [
+    const SOURCES: [(&str, &str); 24] = [
         ("app.rs", include_str!("app.rs")),
         ("basket.rs", include_str!("basket.rs")),
         ("clean.rs", include_str!("clean.rs")),
@@ -292,6 +300,11 @@ mod catalog_tests {
         ("demo_backend.rs", include_str!("demo_backend.rs")),
         ("describe.rs", include_str!("describe.rs")),
         ("details.rs", include_str!("details.rs")),
+        ("dups/flow.rs", include_str!("dups/flow.rs")),
+        ("dups/mod.rs", include_str!("dups/mod.rs")),
+        ("dups/select.rs", include_str!("dups/select.rs")),
+        ("dups/source.rs", include_str!("dups/source.rs")),
+        ("dups/view.rs", include_str!("dups/view.rs")),
         ("explore.rs", include_str!("explore.rs")),
         ("fonts.rs", include_str!("fonts.rs")),
         ("home.rs", include_str!("home.rs")),

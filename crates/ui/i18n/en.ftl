@@ -600,3 +600,197 @@ window-resize-bottom-right = Resize window: bottom-right corner
 window-resize-top-right = Resize window: top-right corner
 window-resize-bottom-left = Resize window: bottom-left corner
 window-resize-top-left = Resize window: top-left corner
+
+## Duplicates (PLAN.md §3.12).
+
+view-duplicates = Duplicates
+dup-chip-searching = Searching…
+dup-menu-here = Find duplicates here
+dup-menu-busy = A search is already running
+dup-menu-off-limits = Windows, programs and AppData are not searched
+dup-folder-desktop = Desktop
+dup-folder-documents = Documents
+dup-folder-pictures = Pictures
+dup-folder-videos = Videos
+dup-folder-music = Music
+dup-setup-title = Find duplicate files
+dup-setup-text = Compares what is inside the files, not their names. It does not look in Windows, programs or AppData, and it never ticks anything by itself.
+dup-partial-scan = The analysis did not finish: only what was analyzed is searched.
+dup-where = Where to look
+dup-no-folders = None of your folders is inside what was analyzed.
+dup-whole-scan = Everything analyzed ({ $name })
+dup-min-size = Minimum size
+dup-min-1 = 1 MB
+dup-min-10 = 10 MB
+dup-min-100 = 100 MB
+dup-search = Find duplicates
+dup-search-none = Tick at least one folder
+dup-back-to-results = Back to the results
+dup-search-failed = The search stopped because of an error. Try again.
+dup-searching-title = Looking for duplicates…
+dup-searching-text = Files of the same size are read. You can switch views meanwhile.
+dup-phase-selecting = Choosing which files to compare…
+dup-phase-ends = Comparing the start and the end…
+dup-phase-contents = Comparing the whole contents…
+dup-searching-files = Files: { $done } of { $total }
+dup-searching-bytes = Read: { $done } of { $total }
+dup-headline = Up to { $size } can be recovered
+dup-none-title = No duplicate files
+dup-none-text = No file identical to another was found in what was searched.
+dup-zero-title = These copies free no space
+dup-subtitle =
+    { $n ->
+        [one] { $count } group, keeping one copy. The space is freed when you empty the Recycle Bin.
+       *[other] { $count } groups, keeping one copy of each. The space is freed when you empty the Recycle Bin.
+    }
+dup-new-search = New search
+dup-may-share = On this drive copies can share space: less may be recovered.
+dup-all-groups = In every group:
+dup-by-date = Oldest and newest go by the modification date.
+dup-keep-oldest = Keep the oldest
+dup-keep-newest = Keep the newest
+dup-keep-shortest = Keep the shortest path
+dup-keep-menu = Keep…
+dup-clear = Clear selection
+dup-group-detail =
+    { $n ->
+        [one] { $count } copy of { $size }
+       *[other] { $count } copies · { $size } each
+    }
+dup-group-upto = up to { $size }
+dup-group-links = Hard links: frees no space
+dup-stays = Stays
+dup-stays-why = This is the copy that stays. Untick another one to tick this one.
+dup-basket-why = The basket already includes it, so it does not count as the copy that stays.
+dup-linked = Hard link
+dup-linked-why = The file has another name on the drive: removing this one frees no space.
+dup-modified = modified { $detail }
+dup-selected =
+    { $n ->
+        [0] No copies chosen
+        [one] { $count } copy chosen · { $size }
+       *[other] { $count } copies chosen · { $size }
+    }
+dup-send = Send to the Recycle Bin…
+dup-folders-count =
+    { $n ->
+        [one] { $count } folder
+       *[other] { $count } folders
+    }
+dup-left-one = Left out of the search: { $name }. See details
+dup-left-both = Left out of the search: { $name } and { $detail }. See details
+dup-left-title = What was left out
+dup-close = Close
+dup-skip-cloud =
+    { $n ->
+        [one] { $count } file is only in the cloud: it was not downloaded or compared.
+       *[other] { $count } files are only in the cloud: they were not downloaded or compared.
+    }
+dup-skip-changed-scan =
+    { $n ->
+        [one] { $count } file changed since the analysis.
+       *[other] { $count } files changed since the analysis.
+    }
+dup-skip-changed-reading =
+    { $n ->
+        [one] { $count } file changed while it was read.
+       *[other] { $count } files changed while they were read.
+    }
+dup-skip-open =
+    { $n ->
+        [one] { $count } file could not be opened.
+       *[other] { $count } files could not be opened.
+    }
+dup-skip-read =
+    { $n ->
+        [one] { $count } file could not be read.
+       *[other] { $count } files could not be read.
+    }
+dup-skip-link =
+    { $n ->
+        [one] { $count } link is not followed.
+       *[other] { $count } links are not followed.
+    }
+dup-skip-system =
+    { $n ->
+        [one] { $count } Windows file is not compared.
+       *[other] { $count } Windows files are not compared.
+    }
+dup-skip-identity =
+    { $n ->
+        [one] { $count } file cannot be told apart reliably.
+       *[other] { $count } files cannot be told apart reliably.
+    }
+dup-left-projects = Project folders, which are not compared:
+dup-root-denied = Windows, programs and AppData are not searched:
+dup-root-link = The chosen folder is a link and is not followed:
+dup-root-project = The chosen folder belongs to a project:
+dup-root-unreadable = The chosen folder could not be read:
+dup-left-partial = Folders not fully analyzed (what was there was compared):
+dup-left-unlisted =
+    { $n ->
+        [one] { $count } folder could not be listed: a copy may be missing.
+       *[other] { $count } folders could not be listed: a copy may be missing.
+    }
+dup-confirm-title = Review before sending
+dup-confirm-subtitle =
+    { $n ->
+        [one] { $count } copy
+       *[other] { $count } copies
+    } from { $done ->
+        [one] { $total } group
+       *[other] { $total } groups
+    } · { $size }
+dup-confirm-kept = At least one copy of each group stays, and the others are compared with it again just before they are sent.
+dup-confirm-cloud =
+    { $n ->
+        [one] { $count } copy is synced with OneDrive: deleting it also removes it from the cloud.
+       *[other] { $count } copies are synced with OneDrive: deleting them also removes them from the cloud.
+    }
+dup-confirm-rejected =
+    { $n ->
+        [one] { $count } copy cannot be sent
+       *[other] { $count } copies cannot be sent
+    }
+dup-go = Send to the Recycle Bin
+dup-go-dry = Simulate sending
+dup-run-title = Sending to the Recycle Bin…
+dup-run-phase = Comparing again and sending…
+dup-run-read = Read again: { $done } of { $total }
+dup-run-copies = Copies: { $done } of { $total }
+dup-sum-head = Sent to the Recycle Bin
+dup-sum-dry = Simulation: this is what would have been sent
+dup-sum-copies =
+    { $n ->
+        [one] { $count } copy · { $size }
+       *[other] { $count } copies · { $size }
+    }
+dup-sum-freed = The space is freed when you empty the Recycle Bin.
+dup-sum-cancelled = You cancelled: what already reached the Recycle Bin stays there.
+dup-sum-not-sent = Not sent
+dup-sum-reason = { $count }: { $detail }
+dup-sum-back = Back to duplicates
+dup-why-no-kept = the group keeps no copy
+dup-why-repeated = it is the same file as another in the list
+dup-why-kept-basket = the copy that was staying is in the basket
+dup-why-volume = no copy stays on its drive
+dup-why-kept-unavailable = the copy that stays could not be checked
+dup-why-in-bin = the copy that was staying is in the Recycle Bin
+dup-why-missing = it no longer exists
+dup-why-denied = Windows does not allow access
+dup-why-in-use = it is in use
+dup-why-changed = it changed since the search
+dup-why-different = its contents are not the same
+dup-why-stream = it has extra data that the other copies may not have
+dup-why-streams-unknown = it could not be checked for extra data
+dup-why-cloud = it is only in the cloud
+dup-why-directory = it is now a folder
+dup-why-link = it is a link
+dup-why-identity = it cannot be told apart reliably
+dup-why-not-local = it is not on this computer
+dup-why-protected = it is protected
+dup-why-no-room = there is no room left in the Recycle Bin
+dup-why-cancelled = you cancelled before its turn
+dup-why-stopped = sending stopped before its turn
+dup-why-refused = Windows did not move it and it is still there
+dup-why-failed = Windows gave error { $code }

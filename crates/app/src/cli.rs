@@ -17,8 +17,9 @@ Usage:
 Options for --demo:
   --stopped                    use a demo tree from a stopped scan (incomplete folders)
   --stress                     (development) a map with ~20,000 cells for worst-case measurements
-  --screen home|scan|map|list|recs|confirm|summary
-                               initial screen (default: home); recs, confirm, and summary are cleanup flow screens
+  --screen home|scan|map|list|recs|confirm|summary|duplicates|duplicates-results|duplicates-confirm|duplicates-summary
+                               initial screen (default: home); recs, confirm, and summary are cleanup flow screens;
+                               the duplicates ones show the duplicate finder's setup, results, confirmation and summary
   --open <folder/folder>       navigate into those folders (with map or list)
   --select <name>              select that item in the folder (with map or list)
   --mark <name>                mark a visible item in the folder for the selection bar; may be repeated
@@ -53,6 +54,14 @@ pub enum Screen {
     Confirm,
     /// The summary after cleaning that basket.
     Summary,
+    /// The setup of the duplicate finder.
+    Duplicates,
+    /// The duplicates found in the demo tree.
+    DuplicatesResults,
+    /// The confirmation to send some of them.
+    DuplicatesConfirm,
+    /// The summary after (simulated) sending.
+    DuplicatesSummary,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -117,9 +126,13 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String> {
                     "recs" => Screen::Recs,
                     "confirm" => Screen::Confirm,
                     "summary" => Screen::Summary,
+                    "duplicates" => Screen::Duplicates,
+                    "duplicates-results" => Screen::DuplicatesResults,
+                    "duplicates-confirm" => Screen::DuplicatesConfirm,
+                    "duplicates-summary" => Screen::DuplicatesSummary,
                     v => {
                         return Err(format!(
-                            "--screen: unknown value `{v}` (expected home, scan, map, list, recs, confirm, or summary)"
+                            "--screen: unknown value `{v}` (expected home, scan, map, list, recs, confirm, summary, duplicates, duplicates-results, duplicates-confirm, or duplicates-summary)"
                         ));
                     }
                 }
@@ -293,8 +306,14 @@ mod tests {
                 .contains("--demo or --scan")
         );
         assert!(p("--demo --screen scan --bench-hover 5").is_err());
-        // GM-m8: cleanup screens (recs, confirm, summary) have no map to measure either.
-        for s in ["recs", "confirm", "summary"] {
+        // GM-m8: cleanup and duplicate screens have no map to measure either.
+        for s in [
+            "recs",
+            "confirm",
+            "summary",
+            "duplicates",
+            "duplicates-results",
+        ] {
             assert!(
                 p(&format!("--demo --screen {s} --bench-hover 5"))
                     .unwrap_err()
@@ -346,6 +365,10 @@ mod tests {
             ("recs", Screen::Recs),
             ("confirm", Screen::Confirm),
             ("summary", Screen::Summary),
+            ("duplicates", Screen::Duplicates),
+            ("duplicates-results", Screen::DuplicatesResults),
+            ("duplicates-confirm", Screen::DuplicatesConfirm),
+            ("duplicates-summary", Screen::DuplicatesSummary),
         ] {
             let c = p(&format!("--demo --screen {v}")).unwrap();
             assert_eq!(c.screen, sc);
@@ -355,7 +378,7 @@ mod tests {
         assert!(
             p("--screen otra --demo")
                 .unwrap_err()
-                .contains("recs, confirm, or summary")
+                .contains("duplicates-confirm, or duplicates-summary")
         );
         assert!(p("--dry-run").unwrap().dry_run);
         assert!(!p("--demo").unwrap().dry_run);

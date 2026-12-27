@@ -954,6 +954,31 @@ pub(crate) fn flat_tree(n: usize) -> Tree {
     })
 }
 
+/// A test tree rooted at `root` with these folders and files at the top.
+#[cfg(test)]
+pub(crate) fn tree_at(root: &str, dirs: &[&str], files: &[&str]) -> Tree {
+    let kids = dirs
+        .iter()
+        .map(|d| dir(d, Vec::new()))
+        .chain(files.iter().map(|f| file(f, 4096, 1)))
+        .collect();
+    let spec = Spec::Dir {
+        name: root.to_string(),
+        kids,
+        flags: flags::DIR,
+        stop: false,
+    };
+    let mut b = TreeBuilder::new();
+    for batch in emit(&spec) {
+        b.add_batch(batch).expect("valid batch");
+    }
+    b.finish(&FinishOptions {
+        now_unix: DEMO_NOW,
+        dedup_hard_links: true,
+        volume_used: None,
+    })
+}
+
 /// Simulated scan "known sites" row: (i18n key, ending bytes, fraction of scan ending). The
 /// sizes are those of the corresponding folders in the demo tree.
 pub const DEMO_KNOWN_ROWS: [(&str, u64, f32); 6] = [

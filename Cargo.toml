@@ -64,6 +64,7 @@ tesela-model = { version = "0.1.7", path = "crates/model" }
 tesela-scanner = { version = "0.1.7", path = "crates/scanner" }
 tesela-layout = { version = "0.1.7", path = "crates/layout" }
 tesela-cleaner = { version = "0.1.7", path = "crates/cleaner" }
+tesela-dupes = { version = "0.1.7", path = "crates/dupes" }
 tesela-update = { version = "0.1.7", path = "crates/update" }
 tesela-ui = { version = "0.1.7", path = "crates/ui" }
 

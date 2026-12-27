@@ -10,6 +10,8 @@ use crate::args;
 use crate::clean::{CleanFlow, FlowEvent, SummaryClick};
 use crate::demo;
 use crate::describe::{self, Special};
+use crate::dups::flow::Dups;
+use crate::dups::source::{DemoSource, DupSource, SystemSource};
 use crate::home::{drive_title, settings_button};
 use crate::icons::Icon;
 use crate::map::MapState;
@@ -65,6 +67,15 @@ pub enum View {
     Map,
     List,
     Recommendations,
+    /// The duplicate finder (PLAN.md §3.12).
+    Duplicates,
+}
+
+impl View {
+    /// Map and list have the details panel and the selection bar; the other views fill the width.
+    fn browses(self) -> bool {
+        matches!(self, View::Map | View::List)
+    }
 }
 
 /// What can be done with an element regarding the basket.
@@ -126,6 +137,8 @@ pub struct Explore {
     pub(crate) view: View,
     /// The cleanup flow: basket, confirmation, execution and summary.
     pub(crate) flow: CleanFlow,
+    /// The duplicate finder: setup, search, results and sending.
+    pub(crate) dups: Dups,
     /// Calculated recommendations (recalculated when changing the tree or open browsers).
     pub(crate) recs: Option<(u64, Recs)>,
     /// Safe is already preselected when opening Recommendations for the first time.
@@ -183,6 +196,18 @@ fn next_version() -> u64 {
     V.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Where the duplicates come from: the demo never reads the disk.
+fn dup_source(backend: &Arc<dyn Backend>, animate: bool) -> Arc<dyn DupSource> {
+    if backend.is_demo() {
+        let delay = if animate { 2000 } else { 0 };
+        Arc::new(DemoSource {
+            delay: Duration::from_millis(delay),
+        })
+    } else {
+        Arc::new(SystemSource)
+    }
+}
+
 impl Explore {
     fn new(tree: Tree, info: ScanInfo, animate: bool, backend: &Arc<dyn Backend>) -> Explore {
         let scripts = crate::fonts::scripts_of_wtf8(tree.names_bytes());
@@ -206,6 +231,7 @@ impl Explore {
             estimate_computes: 0,
             view: View::Map,
             flow: CleanFlow::default(),
+            dups: Dups::new(dup_source(backend, animate)),
             recs: None,
             recs_preselected: false,
             basket_open: false,
@@ -324,6 +350,48 @@ impl Explore {
         }
     }
 
+    /// Places the demo scan on a duplicates screen (captures and tests; search and sending are the simulated ones).
+    pub fn demo_duplicates(
+        &mut self,
+        backend: &Arc<dyn Backend>,
+        what: crate::app::DupStart,
+        dry: bool,
+    ) {
+        use crate::app::DupStart;
+        use crate::dups::select::Keep;
+        self.view = View::Duplicates;
+        if what == DupStart::Setup {
+            return;
+        }
+        let tree = self.tree.clone();
+        let overlay = self.overlay.clone();
+        let view = TreeView::new(&tree, overlay.as_deref());
+        let protection = self.protection.clone();
+        let current = self.root.node;
+        self.dups
+            .search_now(view, &protection, backend, &self.flow.basket, current);
+        if what == DupStart::Results {
+            // One group already chosen, to show how it looks.
+            if let Some(set) = self
+                .dups
+                .outcome
+                .as_mut()
+                .and_then(|o| o.results.sets.first_mut())
+            {
+                set.keep(Keep::ShortestPath);
+            }
+            return;
+        }
+        self.dups.keep_all(Keep::ShortestPath);
+        self.dups.confirm_now(backend, &self.flow.basket);
+        if what == DupStart::Summary {
+            let vol = self.volume_ctx();
+            let used = vol.volume.map(|(t, f)| t.saturating_sub(f));
+            self.dups
+                .run_now(backend, &self.flow.basket, dry, vol, used);
+        }
+    }
+
     /// Places the demo scan on a cleanup flow screen (captures and tests; backup is
     /// the simulated one: it does not touch the disc).
     pub fn demo_clean(
@@ -404,7 +472,7 @@ impl Explore {
 
     /// Can I go back to the home screen? Not while a cleanup (such as closing the window) is running.
     pub(crate) fn can_go_home(&self) -> bool {
-        !self.flow.is_running()
+        !self.flow.is_running() && !self.dups.is_running()
     }
 
     /// Can you go up a level?
@@ -516,6 +584,7 @@ impl Explore {
         if removed.is_empty() {
             return;
         }
+        self.dups.prune_removed(removed);
         let tree = self.tree.clone();
         let mut loc = crate::treepath::Locator::new(&tree);
         let ov = Arc::make_mut(
@@ -622,6 +691,7 @@ impl Explore {
             let FlowEvent::Removed(v) = ev;
             self.apply_removed(&v);
         }
+        self.poll_duplicates(&ctx, env);
         self.ensure_recs(env);
         self.sync_blocked_hint();
         if self.flow.recheck {
@@ -643,6 +713,10 @@ impl Explore {
             }
             return;
         }
+        if self.dups.in_summary() {
+            self.duplicates_summary(ui, env);
+            return;
+        }
         self.handle_keys(&ctx, env);
         let pal = env.pal;
 
@@ -651,10 +725,18 @@ impl Explore {
             .exact_size(32.0)
             .frame(bar_frame(pal.surface_alt))
             .show(ui, |ui| self.status_bar(ui, env));
-        egui::Panel::bottom("tesela-basket")
-            .exact_size(56.0)
-            .frame(bar_frame(pal.surface))
-            .show(ui, |ui| self.basket_bar(ui, env));
+        // The duplicates view has its own action bar: the basket is another operation and is never mixed in.
+        if self.view != View::Duplicates {
+            egui::Panel::bottom("tesela-basket")
+                .exact_size(56.0)
+                .frame(bar_frame(pal.surface))
+                .show(ui, |ui| self.basket_bar(ui, env));
+        } else if self.duplicates_has_bar() {
+            egui::Panel::bottom("tesela-dup-bar")
+                .exact_size(56.0)
+                .frame(bar_frame(pal.surface))
+                .show(ui, |ui| self.duplicates_bar(ui, env));
+        }
         egui::Panel::top("tesela-toolbar")
             .exact_size(56.0)
             .frame(bar_frame(pal.surface))
@@ -679,8 +761,8 @@ impl Explore {
                     .show(ui, |ui| self.sidebar(ui, env));
                 self.sidebar_overflow = out.content_size.y > out.inner_rect.height() + 0.5;
             });
-        // Recommendations fill the entire width (as in the mockup): no details panel.
-        if self.view != View::Recommendations {
+        // Recommendations (as in the mockup) and duplicates fill the entire width: no details panel.
+        if self.view.browses() {
             egui::Panel::right("tesela-details")
                 .exact_size(300.0)
                 .resizable(false)
@@ -693,7 +775,7 @@ impl Explore {
         }
         // The selection bar always goes (same height) and only in the central column, behind the side panels: yes
         // If it appeared only when marking, the map would be repositioned under the pointer, and removing the height of the sidebar would make it overflow.
-        if self.view != View::Recommendations {
+        if self.view.browses() {
             let fill = if self.multi.is_empty() {
                 pal.bg
             } else {
@@ -714,11 +796,16 @@ impl Explore {
                 View::Map => crate::map::show(ui, env, self),
                 View::List => list::show(ui, env, self),
                 View::Recommendations => self.recs_ui(ui, env),
+                View::Duplicates => self.duplicates_ui(ui, env),
             });
+        if self.view == View::Duplicates {
+            self.basket_open = false;
+        }
         self.basket_window(&ctx, env);
         let vol = self.volume_ctx();
         let used = vol.volume.map(|(t, f)| t.saturating_sub(f));
         self.flow.show_modals(&ctx, env, vol, used);
+        self.duplicates_modals(&ctx, env);
         // "Open in Explorer" result: the background thread replies to the caller; an unresponsive shell or a
         // error come out as a warning.
         if let Some(h) = &mut self.reveal {
@@ -738,12 +825,7 @@ impl Explore {
             self.toast = Some((msg, ctx.input(|i| i.time) + 3.0));
         }
         // Temporary notice ("Copied Route"): above the basket bar and, if present, the selection bar.
-        let toast_lift = -110.0
-            - if self.view == View::Recommendations {
-                0.0
-            } else {
-                46.0
-            };
+        let toast_lift = -110.0 - if self.view.browses() { 46.0 } else { 0.0 };
         if let Some((msg, until)) = &self.toast {
             let now = ctx.input(|i| i.time);
             if now < *until {
@@ -760,6 +842,42 @@ impl Explore {
                 self.toast = None;
             }
         }
+    }
+
+    /// Advances the duplicates threads and applies what a sending removed.
+    fn poll_duplicates(&mut self, ctx: &egui::Context, env: &mut Env) {
+        self.dups.poll(ctx, env.backend, &self.flow.basket);
+        for removed in self.dups.take_events() {
+            self.apply_removed(&removed);
+        }
+        self.dups
+            .sync_basket(&self.flow.basket, env.backend.as_ref());
+        if let Some((key, secs)) = self.dups.notice.take() {
+            self.toast = Some((env.tr.t(key), ctx.input(|i| i.time) + secs));
+        }
+    }
+
+    /// "Find duplicates here": opens the duplicates view with only that folder ticked.
+    pub(crate) fn find_duplicates_in(&mut self, id: NodeId) {
+        let view = TreeView::new(&self.tree, self.overlay.as_deref());
+        self.dups.search_in(view, &self.protection, id);
+        self.view = View::Duplicates;
+    }
+
+    /// Why "Find duplicates here" cannot be used on `sel`, if it is offered at all: the catalog identifier of the reason,
+    /// `None` inside when it can.
+    pub(crate) fn duplicates_menu(&self, sel: Sel) -> Option<Option<&'static str>> {
+        let Sel::Node(id) = sel else { return None };
+        if !self.tree.node(id).is_dir() || describe::special(&self.tree, id).is_some() {
+            return None;
+        }
+        Some(if self.dups.is_searching() {
+            Some("dup-menu-busy")
+        } else if !Dups::searchable(self.view(), &self.protection, id) {
+            Some("dup-menu-off-limits")
+        } else {
+            None
+        })
     }
 
     /// Open Explorer with `path` selected WITHOUT locking the interface. If there is already an unfinished request or
@@ -781,7 +899,7 @@ impl Explore {
 
     fn handle_keys(&mut self, ctx: &egui::Context, env: &mut Env) {
         // With a modal window open ("About") NO exploration shortcut works, neither does Ctrl+F or F5.
-        if env.modal_open || self.flow.modal_open() {
+        if env.modal_open || self.flow.modal_open() || self.dups.modal_open() {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
@@ -795,7 +913,8 @@ impl Explore {
         if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::Home)) && self.can_go_home() {
             env.actions.push(Action::GoHome);
         }
-        if self.search_focused {
+        // The duplicates view has no map or list to move around in.
+        if self.search_focused || self.view == View::Duplicates {
             return;
         }
         // An open menu stays with the keyboard (Escape closes it, Enter activates its option).
@@ -812,9 +931,7 @@ impl Explore {
             self.up();
         }
         // Ctrl+A: mark everything that is seen (the hits if there is a search). The search engine has its own (it already came up).
-        if self.view != View::Recommendations
-            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A))
-        {
+        if self.view.browses() && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
             self.marks_all_here();
         }
         if nav
@@ -825,7 +942,7 @@ impl Explore {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             // First the marked is emptied, then the search and finally the active element.
-            if self.view != View::Recommendations && !self.multi.is_empty() {
+            if self.view.browses() && !self.multi.is_empty() {
                 self.multi.clear();
             } else if !self.search.is_empty() {
                 self.search.clear();
@@ -1071,8 +1188,10 @@ impl Explore {
                 }));
             }
         }
-        ui.add_space(14.0);
+        ui.add_space(8.0);
         widgets::section_label(ui, &pal, &env.tr.t("sidebar-views"));
+        // The four views sit closer than the rest so that the legend below still fits at 1280 x 800.
+        ui.spacing_mut().item_spacing.y = 2.0;
         for (view, icon, key) in [
             (View::Map, Icon::DataTreemap, "view-map"),
             (View::List, Icon::TextBulletList, "view-list"),
@@ -1100,8 +1219,17 @@ impl Explore {
         ) {
             self.view = View::Recommendations;
         }
+        // Duplicates, saying so while a search runs.
+        let searching = self.dups.is_searching();
+        let chip = searching.then(|| env.tr.t("dup-chip-searching"));
+        let label = env.tr.t("view-duplicates");
+        let selected = self.view == View::Duplicates;
+        if sidebar_item(ui, env, Icon::Copy, &label, selected, true, chip.as_deref()) {
+            self.view = View::Duplicates;
+        }
+        ui.spacing_mut().item_spacing.y = 6.0;
 
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         widgets::section_label(ui, &pal, &env.tr.t("sidebar-types"));
         // The 7 types and the 3 grays with meaning, in TWO columns: fits in 1280 x 800 without scrolling.
         let mut entries: Vec<(egui::Color32, Option<egui::Color32>, String, Option<String>)> =
@@ -1328,7 +1456,7 @@ fn sidebar_item(
 ) -> bool {
     let pal = env.pal;
     let (rect, resp) = ui.allocate_exact_size(
-        vec2(ui.available_width(), 36.0),
+        vec2(ui.available_width(), 34.0),
         if enabled {
             Sense::click()
         } else {
