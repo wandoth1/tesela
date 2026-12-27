@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tesela_cleaner::duplicates::{
+    DupCopyReport, DupGroup, DupPreview, DupPreviewItem, DupReason, DupRejected, DupReport,
+    DupStatus, DupUnfit,
+};
 use tesela_cleaner::engine::{StatsSnapshot, UnitSpec};
 use tesela_cleaner::exec::BinReport;
 use tesela_cleaner::paths::PathKey;
@@ -20,9 +24,9 @@ use tesela_cleaner::protect::{ChildAction, Exempt, ProtectionRoots};
 use tesela_cleaner::recycle::BinItem;
 use tesela_cleaner::sys::FileIdentity;
 use tesela_cleaner::{
-    ApproveOptions, Backend, Basket, Browser, CategoryId, Destination, ExecError, ExecOptions, Fit,
-    ItemReport, ItemStatus, Phase, Plan, PlanItem, Progress, Protection, Removed, Report, Risk,
-    Source, UnfitReason, Verdict, rules,
+    ApproveOptions, Backend, Basket, Browser, CategoryId, Destination, DupApproval, ExecError,
+    ExecOptions, Fit, ItemReport, ItemStatus, Phase, Plan, PlanItem, Progress, Protection, Removed,
+    Report, Risk, Source, UnfitReason, Verdict, rules,
 };
 use tesela_model::{Tree, View};
 
@@ -551,6 +555,153 @@ impl Backend for DemoBackend {
                 free_after: d.free + freed,
             });
         }
+        progress.set_phase(Phase::Done);
+        Ok(rep)
+    }
+
+    /// The same checks the real approval makes, as far as the synthetic tree can tell. Nothing it returns can be run by
+    /// the real cleaner: it carries no plan.
+    fn approve_duplicates(
+        &self,
+        groups: &[DupGroup],
+        basket: &Basket,
+        _cancel: &Arc<AtomicBool>,
+    ) -> DupApproval {
+        let mut loc = Locator::new(&self.tree);
+        let roots: Vec<PathKey> = basket
+            .sources()
+            .filter_map(|s| match s {
+                Source::Category(id) => Some(self.category_roots(*id)),
+                _ => None,
+            })
+            .flatten()
+            .map(|r| PathKey::new(&r))
+            .collect();
+        let in_basket = |path: &Path| {
+            let key = PathKey::new(path);
+            basket.covers(&key) || roots.iter().any(|r| key.is_same_or_under(r))
+        };
+        let mut preview = DupPreview::default();
+        for (group, g) in groups.iter().enumerate() {
+            let kept = g.keep.iter().any(|c| !in_basket(&c.path));
+            let mut sent = 0u64;
+            for copy in &g.send {
+                let mut reject = |reason| {
+                    preview.rejected.push(DupRejected {
+                        group,
+                        path: copy.path.clone(),
+                        reason,
+                        kept_problem: None,
+                    });
+                };
+                if !kept {
+                    reject(DupReason::KeptInBasket);
+                    continue;
+                }
+                let Some(node) = loc.locate(&copy.path) else {
+                    reject(DupReason::Missing);
+                    continue;
+                };
+                if self.prot.target_verdict(&PathKey::new(&copy.path)) != Verdict::Allowed {
+                    reject(DupReason::Protected);
+                    continue;
+                }
+                let n = self.tree.node(node);
+                if let Fit::Unfit(reason) = self.fit(n.alloc.max(n.logical)) {
+                    preview.unfit.push(DupUnfit {
+                        path: copy.path.clone(),
+                        bytes: n.alloc,
+                        reason,
+                    });
+                    continue;
+                }
+                preview.items.push(DupPreviewItem {
+                    group,
+                    path: copy.path.clone(),
+                    bytes: n.alloc,
+                    cloud_synced: n.flags & tesela_model::flags::CLOUD != 0,
+                });
+                sent += 1;
+            }
+            if sent > 0 {
+                preview.groups += 1;
+                preview.bytes_to_read += g.size * (sent + 1);
+            }
+        }
+        DupApproval::simulated(preview)
+    }
+
+    fn execute_duplicates(
+        &self,
+        approval: &DupApproval,
+        _basket: &Basket,
+        opts: &ExecOptions,
+        progress: &Arc<Progress>,
+    ) -> Result<DupReport, ExecError> {
+        use std::sync::atomic::Ordering;
+        let preview = approval.preview();
+        let mut loc = Locator::new(&self.tree);
+        let mut rep = DupReport {
+            dry_run: opts.dry_run,
+            ..DupReport::default()
+        };
+        progress.set_items_total(preview.items.len());
+        progress
+            .bytes_to_hash
+            .store(preview.bytes_to_read, Ordering::Relaxed);
+        progress.set_phase(Phase::Recycling);
+        let count = preview.items.len().max(1) as u32;
+        for (i, item) in preview.items.iter().enumerate() {
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay / count);
+            }
+            let mut removed = Vec::new();
+            let status = if progress.is_cancelled() {
+                rep.not_sent += 1;
+                DupStatus::NotSent(DupReason::Cancelled)
+            } else {
+                rep.recycled += 1;
+                rep.recycled_bytes += item.bytes;
+                if opts.dry_run {
+                    DupStatus::WouldRecycle
+                } else {
+                    if let Some(node) = loc.locate(&item.path) {
+                        removed.push(Removed {
+                            path: item.path.clone(),
+                            is_dir: false,
+                            removed: true,
+                            bytes: item.bytes,
+                            logical: self.tree.node(node).logical,
+                            files: 1,
+                        });
+                    }
+                    DupStatus::Recycled
+                }
+            };
+            rep.copies.push(DupCopyReport {
+                group: item.group,
+                path: item.path.clone(),
+                status,
+                kept: None,
+                kept_problem: None,
+                removed,
+            });
+            let read = preview.bytes_to_read * (i as u64 + 1) / u64::from(count);
+            progress.bytes_hashed.store(read, Ordering::Relaxed);
+            progress.add_item_done();
+        }
+        for unfit in &preview.unfit {
+            rep.not_sent += 1;
+            rep.copies.push(DupCopyReport {
+                group: 0,
+                path: unfit.path.clone(),
+                status: DupStatus::NotSent(DupReason::DoesNotFit(unfit.reason)),
+                kept: None,
+                kept_problem: None,
+                removed: Vec::new(),
+            });
+        }
+        rep.cancelled = progress.is_cancelled();
         progress.set_phase(Phase::Done);
         Ok(rep)
     }

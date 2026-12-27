@@ -2,6 +2,7 @@
 //! SIMULATED backend that never touches the disk (in `tesela-ui`).
 
 use crate::basket::Basket;
+use crate::duplicates::{DupGroup, DupPlan, DupPreview, DupReport};
 use crate::exec::{ExecError, ExecOptions, Progress, Report};
 use crate::plan::{ApproveOptions, Cleaner, Plan};
 use crate::process::{self, Browser};
@@ -11,6 +12,40 @@ use crate::rules::CategoryId;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+
+/// An approved duplicates request: its description, and the plan behind it, if any.
+///
+/// The plan is private and can only come from [`Cleaner::approve_duplicates`] (no other code can build a [`DupPlan`]
+/// with anything to send). A simulated backend builds a description alone, with [`DupApproval::simulated`], and the real
+/// [`Cleaner`] refuses to execute it.
+#[derive(Clone, Debug, Default)]
+pub struct DupApproval {
+    preview: DupPreview,
+    plan: Option<DupPlan>,
+}
+
+impl DupApproval {
+    /// An approval that nothing real can execute: for simulated backends.
+    pub fn simulated(preview: DupPreview) -> DupApproval {
+        DupApproval {
+            preview,
+            plan: None,
+        }
+    }
+
+    pub fn preview(&self) -> &DupPreview {
+        &self.preview
+    }
+}
+
+impl From<DupPlan> for DupApproval {
+    fn from(plan: DupPlan) -> DupApproval {
+        DupApproval {
+            preview: plan.preview(),
+            plan: Some(plan),
+        }
+    }
+}
 
 /// What the UI needs from the `cleaner`.
 pub trait Backend: Send + Sync {
@@ -36,6 +71,22 @@ pub trait Backend: Send + Sync {
         opts: &ExecOptions,
         progress: &Arc<Progress>,
     ) -> Result<Report, ExecError>;
+    /// Approves sending duplicate copies to the Recycle Bin (see [`Cleaner::approve_duplicates`]). `basket` is the
+    /// basket as it is now.
+    fn approve_duplicates(
+        &self,
+        groups: &[DupGroup],
+        basket: &Basket,
+        cancel: &Arc<AtomicBool>,
+    ) -> DupApproval;
+    /// Executes an approved duplicates request (see [`Cleaner::execute_duplicates`]). `basket` is the live one.
+    fn execute_duplicates(
+        &self,
+        approval: &DupApproval,
+        basket: &Basket,
+        opts: &ExecOptions,
+        progress: &Arc<Progress>,
+    ) -> Result<DupReport, ExecError>;
     /// Open browsers (for UX only).
     fn running_browsers(&self) -> Vec<Browser>;
     /// Local log and history folder (`%LOCALAPPDATA%\Tesela`).
@@ -77,6 +128,27 @@ impl Backend for Cleaner {
         progress: &Arc<Progress>,
     ) -> Result<Report, ExecError> {
         Cleaner::execute(self, plan, opts, progress)
+    }
+    fn approve_duplicates(
+        &self,
+        groups: &[DupGroup],
+        basket: &Basket,
+        cancel: &Arc<AtomicBool>,
+    ) -> DupApproval {
+        DupApproval::from(Cleaner::approve_duplicates(self, groups, basket, cancel))
+    }
+    fn execute_duplicates(
+        &self,
+        approval: &DupApproval,
+        basket: &Basket,
+        opts: &ExecOptions,
+        progress: &Arc<Progress>,
+    ) -> Result<DupReport, ExecError> {
+        match &approval.plan {
+            Some(plan) => Cleaner::execute_duplicates(self, plan, basket, opts, progress),
+            // Not an approval of this cleaner: nothing is touched, and it has to be approved again.
+            None => Err(ExecError::NeedsReconfirm(Vec::new())),
+        }
     }
     fn running_browsers(&self) -> Vec<Browser> {
         process::running_browsers()

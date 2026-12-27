@@ -260,6 +260,86 @@ impl DupPlan {
     }
 }
 
+/// A copy an approval would send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DupPreviewItem {
+    /// Position of the group in the request.
+    pub group: usize,
+    pub path: PathBuf,
+    /// Bytes on disk.
+    pub bytes: u64,
+    /// Synced with the cloud: sending it also removes it there.
+    pub cloud_synced: bool,
+}
+
+/// A copy that does not fit in the Recycle Bin and stays where it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DupUnfit {
+    pub path: PathBuf,
+    /// Bytes on disk.
+    pub bytes: u64,
+    pub reason: UnfitReason,
+}
+
+/// What a confirmation shows of an approval. It is a plain description: nothing can be executed from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DupPreview {
+    /// Groups of the request with at least one copy to send.
+    pub groups: usize,
+    /// Copies that would be sent.
+    pub items: Vec<DupPreviewItem>,
+    pub unfit: Vec<DupUnfit>,
+    /// As [`DupPlan::bytes_to_read`].
+    pub bytes_to_read: u64,
+    pub rejected: Vec<DupRejected>,
+}
+
+impl DupPreview {
+    /// Bytes on disk of the copies that would be sent.
+    pub fn bytes(&self) -> u64 {
+        self.items.iter().map(|i| i.bytes).sum()
+    }
+}
+
+impl DupPlan {
+    /// The description of this plan for the confirmation.
+    pub fn preview(&self) -> DupPreview {
+        let items = self
+            .groups
+            .iter()
+            .flat_map(|g| {
+                g.send
+                    .iter()
+                    .filter(|i| !i.is_unfit())
+                    .map(|i| DupPreviewItem {
+                        group: g.request,
+                        path: i.path.clone(),
+                        bytes: i.bytes(),
+                        cloud_synced: i.cloud_synced,
+                    })
+            })
+            .collect();
+        let unfit = self
+            .items()
+            .filter_map(|i| match i.fit {
+                Fit::Unfit(reason) => Some(DupUnfit {
+                    path: i.path.clone(),
+                    bytes: i.bytes(),
+                    reason,
+                }),
+                Fit::Fits => None,
+            })
+            .collect();
+        DupPreview {
+            groups: self.groups(),
+            items,
+            unfit,
+            bytes_to_read: self.bytes_to_read(),
+            rejected: self.rejected.clone(),
+        }
+    }
+}
+
 /// What happened to one copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DupCopyReport {
